@@ -1,0 +1,4533 @@
+---
+title: "Intrinsic electrophysiology of PV+ fast-spiking interneurons in human cortex:
+        comparison of DCF- and WFA-identified cells"
+author: "Florian Wildner"
+date: "20.11.2026"
+output:
+  html_document:
+    encoding: UTF-8
+---
+
+# Analysis code for: Human FSI intrinsic electrophysiology
+
+This document contains the complete analysis pipeline for the paper
+"Biochemical labeling of fast-spiking interneurons in the human temporal
+cortex reveals functional diversity and pronounced perineuronal nets in
+layer 4" (Wildner et al., 2026) It covers QC, primary group comparisons
+(LMM), dimensionality reduction, unsupervised clustering and validation,
+UMAP embedding, anatomical marker (PV/SST) analysis, cortical depth, and
+sEPSC analysis.
+
+Run order: top to bottom in a fresh R session; all sections depend on
+earlier ones. Outputs (figures and tables) are written to
+`output/<date>/`.
+
+```{r echo=FALSE, message=FALSE, warning=FALSE}
+# Code initialization etc. 
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = FALSE,
+  message = FALSE,
+  fig.align = 'center',
+  fig.width = 5,
+  fig.height = 4
+)
+
+# -----------------------------
+# Libraries
+# -----------------------------
+library(umap)
+library(ggcorrplot)
+library(ggplot2)
+library(ggpubr)
+library(sigclust)
+library(dendextend)
+library(rstatix)
+library(viridis)
+library(gridExtra)
+library(scico)
+library(gghalves)
+library(tidyverse)
+library(dplyr)
+
+# -----------------------------
+# Output directory + save helper
+# -----------------------------
+
+# create date string (YYMMDD)
+date_str <- format(Sys.Date(), "%y%m%d")
+
+# relative output path (inside project folder)
+out_dir <- file.path("output", date_str)
+
+# create directory if it doesn't exist
+if (!dir.exists(out_dir)) {
+  dir.create(out_dir, recursive = TRUE)
+}
+
+options(fig_out_dir = out_dir)
+
+save_fig <- function(plot, name, w = 5, h = 4, device = "eps") {
+
+  out_dir <- getOption("fig_out_dir")
+
+  ggsave(
+    filename = file.path(out_dir, paste0(name, ".", device)),
+    plot = plot,
+    width = w,
+    height = h,
+    units = "in",
+    device = device
+  )
+}
+```
+
+# **General analysis approach**
+
+## 0.1 Load and prepare data
+
+Raw electrophysiological data are loaded from CSV, filtered for cell
+identity, and split into metadata and numeric features. Quality control
+excludes recordings with depolarized resting membrane potentials.
+
+```{r}
+# -----------------------------
+# Load data
+# -----------------------------
+col <- c(
+  "c","c","n","c","c",
+  "c","c","c","c","c","c",
+  "n","c","c",
+  "n","n","n","n","n","n","n","n","n","n",
+  "n","n","n","n","n","n","n","n","n","n",
+  "n","n","n","n","n","n","n","n"
+)
+
+df_original <- read_csv(
+  file.path("data", "Human_IN_Properties.csv"),
+  col_types = col
+)
+
+# -----------------------------
+# Filter datasets
+# -----------------------------
+df_sel <- df_original %>%
+  filter(ident %in% c("WFA+", "DCF+"))
+
+df_all <- df_original %>%
+  filter(ident %in% c("WFA+", "DCF+", "none"))
+
+# select dataset to analyze
+df <- df_sel
+# df <- df_all
+
+# -----------------------------
+# QC threshold
+# -----------------------------
+rmp_cutoff <- -50
+r_squared_threshold <- 0.7
+
+df <- df %>%
+  filter(RMP <= rmp_cutoff)  %>%
+  filter(sag_rsquared >= r_squared_threshold) 
+
+# -----------------------------
+# Analysis parameters (defined here for downstream analyses)
+# -----------------------------
+analysis_params <- c(
+  "RMP", "CC_Rm", "CC_tau", 
+  "sag_ratio", "sag_amp", "sag_tau2", 
+  "rheobase",
+  "freq_max", "f_i_slope", "onset_lat",
+  "isi_first", "isi_avg", "isi_cv", "isi_adapt",
+  "amp_cv", "amp_adapt",
+  "ap_amp", "ap_thresh", "ap_width",
+  "ap_rise", "ap_decay",
+  "ap_upstroke", "ap_downstroke", "ap_UDR",
+  "fAHP_amp", "fAHP_time"
+)
+
+# -----------------------------
+# Split metadata vs numeric data
+# -----------------------------
+df_meta <- dplyr::select(df, cell, pat, age, sex, patho, area, clinic,
+                  put_type, ident, burst)
+
+df_anat_raw <- dplyr::select(df, cell, anat_morph, anat_dist, anat_pv, anat_sst)
+
+df_dbl <- dplyr::select(df, cell, all_of(analysis_params))
+
+# -----------------------------
+# Clean dataset
+# -----------------------------
+df_dbl <- df_dbl %>%
+  drop_na() 
+
+cells <- dplyr::select(df_dbl, cell)
+df_dbl <- dplyr::select(df_dbl, -cell)
+```
+
+## 0.2 Setup visualization
+
+1.  Define consistent color palette (Okabe-Ito) for identification
+    methods and clusters
+2.  Create parameter dictionary for publication-ready axis labels
+
+```{r}
+# -----------------------------
+# Color palette (Okabe–Ito)
+# -----------------------------
+my_colors <- c(
+  "WFA+" = "#CC79A7",
+  "DCF+" = "#94D4C6",
+  "1" = "#56B4E9",
+  "2" = "#E69F00",
+  "3" = "#D55E00",
+  "none" = "#999999",
+  "classical FSI" = "#56B4E9",
+  "FSI" = "#56B4E9",
+  "non-FSI" = "#E69F00",
+  "borderline-FSI" = "#D55E00"
+)
+
+# -----------------------------
+# Publication label dictionary
+# -----------------------------
+param_dict <- c(
+  amp_adapt = "Amplitude adaptation index",
+  amp_cv = "Amplitude CV",
+  ap_amp = "AP amplitude (mV)",
+  ap_decay = "AP decay time (ms)",
+  ap_downstroke = "AP downstroke (mV/ms)",
+  ap_rise = "AP rise time (ms)",
+  ap_thresh = "AP threshold (mV)",
+  ap_UDR = "AP upstroke/downstroke ratio",
+  ap_upstroke = "AP upstroke (mV/ms)",
+  ap_width = "AP width (ms)",
+  CC_Rm = "Input resistance (MΩ)",
+  CC_tau = "Membrane tau (ms)",
+  f_i_slope = "F/I slope (Hz/pA)",
+  fAHP_amp = "fAHP amplitude (mV)",
+  fAHP_time = "fAHP time (ms)",
+  freq_max = "Max. firing frequency (Hz)",
+  isi_adapt = "ISI adaptation index",
+  isi_avg = "ISI mean (ms)",
+  isi_cv = "ISI CV",
+  isi_first = "First ISI (ms)",
+  onset_lat = "Onset latency (ms)",
+  rheobase = "Rheobase (pA)",
+  RMP = "Resting membrane potential (mV)",
+  sag_ratio = "Sag ratio",
+  sag_tau2 = "Sag slow time constant (ms)",
+  sag_amp = "Sag amplitude (mV)"
+)
+
+# -----------------------------
+# Publication label dictionary
+# without special characters
+# -----------------------------
+
+# Parameter dictionary without special characters
+param_dict_safe <- c(
+  amp_adapt    = "Amplitude adaptation index",
+  amp_cv       = "Amplitude CV",
+  ap_amp       = "AP amplitude (mV)",
+  ap_decay     = "AP decay time (ms)",
+  ap_downstroke= "AP downstroke (mV/ms)",
+  ap_rise      = "AP rise time (ms)",
+  ap_thresh    = "AP threshold (mV)",
+  ap_UDR       = "AP upstroke/downstroke ratio",
+  ap_upstroke  = "AP upstroke (mV/ms)",
+  ap_width     = "AP width (ms)",
+  CC_Rm        = "Input resistance (MOhm)",
+  CC_tau       = "Membrane tau (ms)",
+  f_i_slope    = "F/I slope (Hz/pA)",
+  fAHP_amp     = "fAHP amplitude (mV)",
+  fAHP_time    = "fAHP time (ms)",
+  freq_max     = "Max. spiking frequency (Hz)",
+  isi_adapt    = "ISI adaptation index",
+  isi_avg      = "ISI average (ms)",
+  isi_cv       = "ISI CV",
+  isi_first    = "ISI first (ms)",
+  onset_lat    = "Onset latency (ms)",
+  rheobase     = "Rheobase (pA)",
+  RMP          = "RMP (mV)",
+  sag_ratio    = "Sag ratio (mV)",
+  sag_tau2     = "Sag slow time constant (ms)",
+  sag_amp      = "Sag amplitude (mV)"
+)
+```
+
+## 0.3 Quality control: Compare series resistance (VC_Rs) and RMP between methods
+
+1.  Boxplots + normality tests (Shapiro-Wilk) + appropriate statistical
+    test (t-test/Wilcoxon)
+2.  Ensures comparable recording quality between DCF+ and WFA+
+    identified cells
+
+```{r}
+# Subset the data for the two groups (DCF+ and WFA+)
+df_subset <- df %>%
+  filter(ident %in% c("DCF+", "WFA+")) %>%
+  filter(RMP <= rmp_cutoff) 
+
+# Descriptives for reporting: Mean ± SEM per group
+vc_rs_stats <- df_subset %>%
+  group_by(ident) %>%
+  summarise(
+    n = sum(!is.na(VC_Rs)),
+    mean = mean(VC_Rs, na.rm = TRUE),
+    sem = sd(VC_Rs, na.rm = TRUE) / sqrt(sum(!is.na(VC_Rs))),
+    .groups = "drop"
+  ) %>%
+  mutate(report = sprintf("%.2f ± %.2f (n = %d)", mean, sem, n))
+
+print(vc_rs_stats)
+
+# VC_Rs comparison
+ggplot(df_subset, aes(ident, VC_Rs, fill = ident)) +
+  geom_boxplot() +
+  geom_point(position = position_jitter(width = 0.1), size = 1) +
+  scale_fill_manual(values = my_colors) +
+  theme_minimal() +
+  labs(x = "Group", y = "VC_Rs")
+
+# Normality tests
+shapiro_dcf <- shapiro.test(df_subset$VC_Rs[df_subset$ident == "DCF+"])
+shapiro_wfa <- shapiro.test(df_subset$VC_Rs[df_subset$ident == "WFA+"])
+
+if (shapiro_dcf$p.value > 0.05 & shapiro_wfa$p.value > 0.05) {
+  t.test(VC_Rs ~ ident, data = df_subset)
+} else {
+  wilcox.test(VC_Rs ~ ident, data = df_subset)
+}
+
+# Same for RMP
+ggplot(df_subset, aes(ident, RMP, fill = ident)) +
+  geom_boxplot() +
+  geom_point(position = position_jitter(width = 0.1), size = 1) +
+  scale_fill_manual(values = my_colors) +
+  theme_minimal()
+
+# Shapiro-Wilk normality test for each group
+shapiro_dcf <- shapiro.test(df_subset$RMP[df_subset$ident == "DCF+"])
+shapiro_wfa <- shapiro.test(df_subset$RMP[df_subset$ident == "WFA+"])
+
+# Check if data is normally distributed
+if (shapiro_dcf$p.value > 0.05 & shapiro_wfa$p.value > 0.05) {
+  # Perform a t-test if data is normally distributed
+  t_test_result <- t.test(RMP ~ ident, data = df_subset)
+  print("T-test result for RMP (DCF+ vs. WFA+):")
+  print(t_test_result)
+} else {
+  # Perform a non-parametric Wilcoxon test if data is not normally distributed
+  wilcox_test_result <- wilcox.test(RMP ~ ident, data = df_subset)
+  print("Wilcoxon test result (non-parametric test) for RMP (DCF+ vs. WFA+)::")
+  print(wilcox_test_result)
+}
+```
+
+# 1.: Comparing identification methods (DCF vs WFA) (Fig 1)
+
+## 1.1: Pre-process for analysis: create data frame
+
+```{r}
+# Initialize dataframe
+df_int <- dplyr::select(df, cell, ident, put_type, all_of(analysis_params))
+df_int<-drop_na(df_int)%>%
+  filter(RMP <= rmp_cutoff)  # Exclude RMP > cutoff
+# Ensure ident is a factor
+df_int$ident <- factor(df_int$ident, levels = c("DCF+", "WFA+"))
+```
+
+## 1.2: Comparison of electrophysiological parameters between DCF+ and WFA+
+
+- A multivariate analysis of variance (MANOVA) was used to test for
+  overall group differences across all 26 electrophysiological
+  parameters between DCF+ and WFA+ neurons.
+
+```{r}
+# --- Prepare data for MANOVA ---
+df_manova <- df_int %>%
+  dplyr::select(ident, all_of(analysis_params)) %>%
+  drop_na()
+
+# Get parameter names
+param_names <- setdiff(names(df_manova), "ident")
+
+cat("Sample sizes:\n")
+print(table(df_manova$ident))
+
+# --- STEP 1: PRIMARY TEST - MANOVA ---
+cat("\n=== MANOVA: Overall Multivariate Test ===\n")
+cat("Null hypothesis: WFA+ and DCF+ have identical multivariate means across all 26 parameters\n\n")
+
+manova_model <- manova(as.matrix(df_manova[, param_names]) ~ ident, 
+                       data = df_manova)
+
+# Use Pillai's trace
+manova_summary <- summary(manova_model, test = "Pillai")
+print(manova_summary)
+
+# Extract p-value
+manova_p <- manova_summary$stats[1, "Pr(>F)"]
+```
+
+## 1.3: Comparison of electrophysiological parameters between DCF+ and WFA+ cells using linear mixed-effect models
+
+1.  Patient-level metadata summarized by identification group, with
+    Wilcoxon rank-sum and Fisher's exact tests for group differences
+    (**Table 1**; `Table1_patient_metadata.csv`).
+2.  Per-parameter LMMs (parameter \~ identification + (1\|patient))
+    tested by LRT against a null model (parameter \~ 1 + (1\|patient)),
+    FDR-corrected; ICCs quantify within- vs. between-patient variance
+    (**primary analysis**; `lmm_results`).
+3.  Residual diagnostics (Q-Q plots, skewness) were computed for all
+    parameters (`residual_qq_all_params.pdf`,
+    `residual_skewness_flags.csv`).
+4.  Parameters with significant raw results and positively skewed
+    residuals were re-analyzed on the log scale as a sensitivity check
+    (`sensitivity_log_scale.csv`).
+5.  A Kenward-Roger small-sample-corrected check was run as an internal
+    robustness preview against the LRT results
+    (`KR_check_internal.csv`).
+6.  Significant parameters were re-tested adjusted for clinical
+    covariates (age, sex, area, clinic), first simultaneously, then each
+    individually (printed).
+7.  A patient-level permutation test (5,000 permutations of group
+    labels) was run as a confirmatory check for all 26 parameters
+    (`permutation_all_26_params.csv`).
+8.  Primary, covariate-adjusted, and permutation results were merged
+    into the final supplementary master table
+    (`Supplement_master_table.csv`).
+9.  Key parameters were visualized as violin-jitter plots with
+    LMM-derived significance stars (**Fig. 1C**;
+    `Fig_1C_Ephys_custom_parameters.pdf`).
+
+```{r}
+library(lme4)
+library(ICC)
+library(lmerTest)
+library(emmeans)
+
+# -----------------------------
+# Merge cell-level data with patient-level metadata
+# -----------------------------
+df_mixed_model <- left_join(
+  df_int,  # keep all columns from df_int
+  df_meta %>% dplyr::select(cell, pat, age, sex, patho, area, clinic),  # add patient metadata
+  by = "cell"
+)
+
+# -----------------------------
+# Design metrics: ICC and design effect per parameter
+# quantify how much variance is attributable to patient-level clustering
+# -----------------------------
+# m := Average number of cells per patient 
+m <- mean(table(df_mixed_model$pat))
+
+icc_results <- data.frame(Parameter = param_names, ICC = numeric(length(param_names)))
+
+for (i in 1:length(param_names)) {
+  param <- param_names[i]
+  model <- lmer(as.formula(paste(param, "~ 1 + (1 | pat)")), data = df_mixed_model)
+  icc_df <- as.data.frame(VarCorr(model))
+  icc_value <- icc_df$vcov[1] / (icc_df$vcov[1] + icc_df$vcov[2])
+  icc_results$ICC[i] <- icc_value
+}
+# Design effect: variance inflation due to non-independent cells per patient
+icc_results$DEFF <- 1 + (m - 1) * icc_results$ICC
+
+# View ICC results
+print(icc_results)
+
+# ============================================================
+# Table 1: Patient-level metadata by identification group
+# ============================================================
+
+# --- Cell distribution across patients ---
+pat_dist <- df_mixed_model %>%
+  count(pat, ident) %>%
+  tidyr::pivot_wider(names_from = ident, values_from = n, values_fill = 0)
+
+print(pat_dist)
+
+# Cells per patient by group
+cat("\nCells per patient (mean ± range):\n")
+print(df_mixed_model %>%
+  count(pat, ident) %>%
+  group_by(ident) %>%
+  summarise(mean_cells = mean(n), min_cells = min(n), max_cells = max(n)))
+
+# -----------------------------
+# One row per patient
+# -----------------------------
+pat_level <- df_mixed_model %>%
+  group_by(pat) %>%
+  summarise(
+    ident = first(ident),
+    n_cells = n(),
+    age = first(age),
+    sex = first(sex),
+    patho = first(patho),
+    area = first(area),
+    clinic = first(clinic),
+    .groups = "drop"
+  )
+print(pat_level)
+
+# Helper: format continuous variable as median [min–max]
+# Age: median [min-max]
+fmt_median <- function(x) {
+  x <- x[!is.na(x)]
+  sprintf("%.1f [%.1f-%.1f]", median(x), min(x), max(x))
+}
+
+# Cells: mean [min-max]
+fmt_mean <- function(x) {
+  x <- x[!is.na(x)]
+  sprintf("%.1f [%.0f-%.0f]", mean(x), min(x), max(x))
+}
+
+df_dcf <- pat_level %>% filter(ident == "DCF+")
+df_wfa <- pat_level %>% filter(ident == "WFA+")
+
+rows <- list()
+
+# --- Continuous: counts, cells per patient, age (with Wilcoxon rank-sum) ---
+age_d <- pat_level$age[pat_level$ident == "DCF+"]
+age_w <- pat_level$age[pat_level$ident == "WFA+"]
+age_test <- wilcox.test(age_d, age_w, exact = FALSE)
+
+rows[[1]] <- data.frame(
+  Covariate = "Patients, n",
+  DCF = as.character(nrow(df_dcf)),
+  WFA = as.character(nrow(df_wfa)),
+  p = ""
+)
+
+rows[[2]] <- data.frame(
+    Covariate = "Cells per patient (mean [min-max])",
+    DCF = fmt_mean(df_dcf$n_cells),
+    WFA = fmt_mean(df_wfa$n_cells),
+    p = ""
+  )
+
+rows[[3]] <- data.frame(
+  Covariate = "Age, years (median [min-max])",
+  DCF = fmt_median(age_d),
+  WFA = fmt_median(age_w),
+  p = sprintf("%.3f (Wilcoxon rank-sum)", age_test$p.value)
+)
+
+# --- Categorical: header row (p + test), then one row per level ---
+add_cat <- function(var, label) {
+  tab <- table(pat_level[[var]], pat_level$ident, useNA = "no")
+  ft  <- fisher.test(tab)
+
+  # header row: category name, empty cells, p with test
+  rows[[length(rows) + 1]] <<- data.frame(
+    Covariate = label,
+    DCF = "",
+    WFA = "",
+    p = sprintf("%.3f (Fisher's exact)", ft$p.value)
+  )
+
+  # level rows: counts, no p
+  for (i in seq_len(nrow(tab))) {
+    level <- rownames(tab)[i]
+    n_d <- tab[i, "DCF+"]
+    n_w <- tab[i, "WFA+"]
+    rows[[length(rows) + 1]] <<- data.frame(
+      Covariate = paste0("  ", level),
+      DCF = sprintf("%d (%.0f%%)", n_d, 100 * n_d / nrow(df_dcf)),
+      WFA = sprintf("%d (%.0f%%)", n_w, 100 * n_w / nrow(df_wfa)),
+      p = NA_character_
+    )
+  }
+}
+
+add_cat("sex",    "Sex")
+add_cat("patho",  "Pathology")
+add_cat("area",   "Cortical Area")
+add_cat("clinic", "Recruiting Site")
+
+table1 <- bind_rows(rows) %>%
+  mutate(p = ifelse(is.na(p), "", p))
+
+print(table1)
+write_csv(table1, file.path(out_dir, "Table1_patient_metadata.csv"))
+
+# ============================================================
+# B. PER-PARAMETER LINEAR MIXED MODELS (PRIMARY ANALYSIS)
+# Value ~ ident + (1 | pat): patient as random intercept.
+# LRT vs null model, then Benjamini-Hochberg FDR correction
+# across the 26 parameters.
+# ============================================================
+
+lmm_results <- lapply(param_names, function(param) {
+  df_p <- df_mixed_model[, c(param, "ident", "pat")] %>% drop_na()
+  colnames(df_p)[1] <- "Value"
+  df_p$pat <- factor(df_p$pat)
+  
+  # sample sizes per method (cells and patients)
+  n_cells_DCF <- sum(df_p$ident == "DCF+")
+  n_cells_WFA <- sum(df_p$ident == "WFA+")
+  n_pat_DCF   <- n_distinct(df_p$pat[df_p$ident == "DCF+"])
+  n_pat_WFA   <- n_distinct(df_p$pat[df_p$ident == "WFA+"])
+  
+  # LMM with LRT
+  m_full <- lmer(Value ~ ident + (1 | pat), data = df_p, REML = FALSE)
+  m_null <- lmer(Value ~ 1 + (1 | pat),     data = df_p, REML = FALSE)
+  lrt <- anova(m_full, m_null)
+  
+  # ICC from REML null model (same subset as the LMM)
+  m_null_reml <- lmer(Value ~ 1 + (1 | pat), data = df_p, REML = TRUE)
+  vc <- as.data.frame(VarCorr(m_null_reml))
+  var_pat  <- vc$vcov[vc$grp == "pat"]
+  var_resid <- vc$vcov[vc$grp == "Residual"]
+  ICC <- var_pat / (var_pat + var_resid)
+
+  # emmeans means for effect direction
+  emm <- as.data.frame(emmeans(m_full, ~ ident))
+  contr <- as.data.frame(pairs(emmeans(m_full, ~ ident), infer = TRUE))
+  
+  data.frame(
+    Parameter = param,
+    ICC = ICC,
+    singular = isSingular(m_full),
+    emmean_DCF = emm$emmean[emm$ident == "DCF+"],
+    emmean_WFA = emm$emmean[emm$ident == "WFA+"],
+    est_dcf_minus_wfa   = contr$estimate,
+    CI95_lower  = contr$lower,
+    CI95_upper  = contr$upper,
+    SE = coef(summary(m_full))["identWFA+", "Std. Error"],
+    LRT_chisq = lrt$Chisq[2],
+    p_lrt = lrt$`Pr(>Chisq)`[2]
+  )
+}) %>% bind_rows() %>%
+  mutate(
+    p.adj.fdr = p.adjust(p_lrt, method = "BH"),
+    p.adj.signif = case_when(
+      p.adj.fdr <= 0.001 ~ "***",
+      p.adj.fdr <= 0.01  ~ "**",
+      p.adj.fdr <= 0.05  ~ "*",
+      TRUE ~ "ns"
+    )
+  ) %>%
+  arrange(p.adj.fdr)
+
+print(lmm_results)
+
+# ========================================================================
+# C1: Residual diagnostics (Q-Q) for all LMMs
+# Screening heuristic: significant LRT + positively skewed residuals
+# -> log-transformed sensitivity check (block C2). No normality tests.
+# ========================================================================
+
+library(gridExtra)
+library(e1071)
+
+qq_list <- list()
+skew_flags <- c()
+
+for (p in param_names) {
+  df_p <- df_mixed_model[, c(p, "ident", "pat")] %>% drop_na()
+  colnames(df_p)[1] <- "Value"
+  m <- lmer(Value ~ ident + (1 | pat), data = df_p, REML = FALSE)
+
+  r <- residuals(m)
+  qq_list[[p]] <- ggplot(data.frame(r = r), aes(sample = r)) +
+    stat_qq(size = 0.7) + stat_qq_line(linewidth = 0.3) +
+    labs(title = p, x = "theoretical", y = "residuals") +
+    theme_classic(base_size = 8)
+
+  skew_flags[p] <- e1071::skewness(r)
+}
+
+ggsave(file.path(out_dir, "residual_qq_all_params.pdf"),
+       marrangeGrob(grobs = qq_list, nrow = 3, ncol = 3))
+
+df_skew <- data.frame(param = names(skew_flags),
+                      resid_skew = round(skew_flags, 2)) %>%
+  arrange(desc(abs(resid_skew)))
+write_csv(df_skew, file.path(out_dir, "residual_skewness_flags.csv"))
+print(df_skew)
+
+# ========================================================================
+# C2: Log-transformed sensitivity re-analysis
+# Rule: raw LRT p < .05 AND residual skewness > 1.5 (positive skew only;
+# log would worsen negative skew, e.g. amp_adapt). Same pipeline:
+# LMM -> LRT -> emmeans, on log scale. Reported as sensitivity only;
+# primary analysis remains the natural-scale pipeline (block B).
+# ========================================================================
+
+# 1) Which parameters get the check?
+df_flags <- df_skew %>%
+  left_join(lmm_results %>% dplyr::select(Parameter, p_lrt, est_dcf_minus_wfa),
+            by = c("param" = "Parameter")) %>%
+  filter(p_lrt < 0.05, resid_skew > 1.5) %>%
+  pull(param)
+
+cat("Log-sensitivity for:", paste(df_flags, collapse = ", "), "\n")
+
+# Parameters with values <= 0 cannot be log-transformed and get no log
+# check; their inference is covered by the patient-level permutation
+# test (no distributional assumption). Print the diagnosis:
+flags_diag <- sapply(df_flags, function(p) {
+  x <- df_mixed_model[[p]]
+  any(x <= 0, na.rm = TRUE)
+})
+cat("log-possible:", paste(df_flags[!flags_diag], collapse = ", "), "\n")
+cat("log IMPOSSIBLE (values <= 0), covered by permutation test:",
+    paste(df_flags[flags_diag], collapse = ", "), "\n")
+
+df_flags_log <- df_flags[!flags_diag]
+
+# 2) Same pipeline on log scale
+lmm_log_results <- lapply(df_flags_log, function(param) {
+  df_p <- df_mixed_model[, c(param, "ident", "pat")] %>% drop_na()
+  colnames(df_p)[1] <- "Value"
+  df_p$pat <- factor(df_p$pat)
+
+  m_full <- lmer(log(Value) ~ ident + (1 | pat), data = df_p, REML = FALSE)
+  m_null <- lmer(log(Value) ~ 1    + (1 | pat), data = df_p, REML = FALSE)
+  lrt <- anova(m_full, m_null)
+
+  contr <- as.data.frame(pairs(emmeans(m_full, ~ ident), infer = TRUE))
+
+  data.frame(
+    Parameter = param,
+    log_est   = contr$estimate,          # log-scale difference
+    ratio     = exp(contr$estimate),     # geometric-mean ratio, interpretable
+    log_CI_lo = contr$lower,
+    log_CI_up = contr$upper,
+    p_lrt_log = lrt$`Pr(>Chisq)`[2]
+  )
+}) %>% bind_rows()
+
+# 3) Side-by-side comparison with the primary analysis
+df_sens_log <- lmm_log_results %>%
+  left_join(lmm_results %>% dplyr::select(Parameter, p_lrt, est_dcf_minus_wfa, p.adj.fdr),
+            by = "Parameter") %>%
+  left_join(df_skew, by = c("Parameter" = "param")) %>%
+  mutate(
+    direction_consistent = sign(log_est) == sign(est_dcf_minus_wfa),
+    sig_primary = p.adj.fdr < 0.05,
+    sig_raw_log = p_lrt_log < 0.05
+  ) %>%
+  arrange(desc(abs(resid_skew)))
+
+print(df_sens_log)
+write_csv(df_sens_log, file.path(out_dir, "sensitivity_log_scale.csv"))
+
+# ========================================================================
+# Kenward-Roger check (internal robustness preview, not reported)
+# Small-sample-corrected inference: KR adjusts both the degrees of
+# freedom and the covariance matrix of the fixed effects. Runs on the
+# same subsets as block B. KR inference requires REML fits (lmerTest
+# refits internally when necessary).
+# ========================================================================
+
+library(lmerTest)   # anova(..., ddf = "Kenward-Roger"); requires pbkrtest
+
+lmm_results_kenward_rogers <- lapply(param_names, function(param) {
+  df_p <- df_mixed_model[, c(param, "ident", "pat")] %>% drop_na()
+  colnames(df_p)[1] <- "Value"
+  df_p$pat   <- factor(df_p$pat)
+  df_p$ident <- factor(df_p$ident, levels = c("DCF+", "WFA+"))
+
+  # REML fit for KR-adjusted inference on the ident effect
+  m_kr <- lmerTest::lmer(Value ~ ident + (1 | pat),
+                         data = df_p, REML = TRUE)
+  a_kr <- anova(m_kr, type = 3, ddf = "Kenward-Roger")
+
+  # same contrast machinery as primary analysis, same direction
+  contr <- as.data.frame(pairs(emmeans(m_kr, ~ ident), infer = TRUE))
+
+  data.frame(
+    Parameter = param,
+    KR_F      = a_kr["ident", "F value"],
+    KR_df_num = a_kr["ident", "NumDF"],
+    KR_df_den = a_kr["ident", "DenDF"],
+    p_kr      = a_kr["ident", "Pr(>F)"],
+    est_kr    = contr$estimate,      # should equal est_dcf_minus_wfa
+    singular  = isSingular(m_kr)
+  )
+}) %>% bind_rows() %>%
+  mutate(p_kr.adj.fdr = p.adjust(p_kr, method = "BH")) %>%
+  arrange(p_kr.adj.fdr)
+
+# --- side-by-side comparison with the primary LRT results ---
+kr_comparison <- lmm_results_kenward_rogers %>%
+  left_join(
+    lmm_results %>% dplyr::select(Parameter, p_lrt, p.adj.fdr),
+    by = "Parameter"
+  ) %>%
+  mutate(
+    sig_LRT = p.adj.fdr < 0.05,
+    sig_KR  = p_kr.adj.fdr < 0.05,
+    agreement = case_when(
+      sig_LRT & sig_KR  ~ "both",
+      sig_LRT & !sig_KR ~ "LRT only (!)",
+      !sig_LRT & sig_KR ~ "KR only (!)",
+      TRUE              ~ "neither"
+    )
+  ) %>%
+  arrange(p.adj.fdr)
+
+print(kr_comparison)
+write_csv(kr_comparison, file.path(out_dir, "KR_check_internal.csv"))
+
+# ========================================================================
+# Robustness check 1: covariate adjustment
+# Do significant effects survive adjustment for clinical covariates?
+# LMM: param ~ ident + age + sex + area + clinic + (1 | pat),
+# tested by LRT against the model without ident. Significant
+# parameters from the primary analysis only.
+# ========================================================================
+
+sig_params_mixed <- lmm_results %>% 
+  filter(p.adj.fdr < 0.05) %>% 
+  pull(Parameter)
+
+lmm_cov_results <- lapply(sig_params_mixed, function(param) {
+  
+  df_p <- df_mixed_model[, c(param, "ident", "pat", "age", "sex", "area", "clinic")] %>%
+    drop_na()
+  
+  colnames(df_p)[1] <- "Value"
+  
+  df_p$age  <- as.numeric(df_p$age)
+  df_p$sex  <- factor(df_p$sex)
+  df_p$area <- factor(df_p$area)
+  df_p$clinic <- factor(df_p$clinic)
+  
+  # DCF+ as reference group
+  df_p$ident <- factor(df_p$ident, levels = c("DCF+", "WFA+"))
+  
+  # Full model (with ident) vs reduced model (without ident)
+  m_full <- lmer(
+    Value ~ ident + age + sex + area + clinic + (1 | pat),
+    data = df_p,
+    REML = FALSE
+  )
+  m_wo <- lmer(
+    Value ~ age + sex + area + clinic + (1 | pat),
+    data = df_p,
+    REML = FALSE
+  )
+  lrt <- anova(m_full, m_wo)
+  
+  # emmeans: same contrast machinery as the primary analysis (DCF - WFA)
+  emm   <- as.data.frame(emmeans(m_full, ~ ident))
+  contr <- as.data.frame(pairs(emmeans(m_full, ~ ident), infer = TRUE))
+  
+  data.frame(
+    Parameter = param,
+    est_dcf_minus_wfa_adj = contr$estimate,
+    CI95_lower_adj = contr$lower,
+    CI95_upper_adj = contr$upper,
+    LRT_chisq_adj = lrt$Chisq[2],
+    p_lrt_adj = lrt$`Pr(>Chisq)`[2],
+    singular_adj = isSingular(m_full)
+  )
+  
+}) %>%
+  bind_rows() %>%
+  mutate(
+    p_lrt_adj.fdr = p.adjust(p_lrt_adj, method = "BH"),
+    sig_after_adj = p_lrt_adj.fdr < 0.05
+  )
+
+print(lmm_cov_results)
+
+# --- Robustness: each clinical covariate individually (estimable models) ---
+# Sensitivity analysis, not reported in the manuscript:
+# one covariate per model.
+
+covariates <- c("age", "sex", "patho", "clinic", "area")
+
+lmm_cov_each <- lapply(sig_params_mixed, function(param) {
+  df_base <- df_mixed_model[, c(param, "ident", "pat", covariates)] %>% drop_na()
+  colnames(df_base)[1] <- "Value"
+  df_base <- df_base %>% mutate(across(c(sex, patho, clinic, area), factor),
+                                age = as.numeric(age))
+
+  sapply(covariates, function(cov) {
+    f_full <- as.formula(paste("Value ~ ident +", cov, "+ (1 | pat)"))
+    f_wo   <- as.formula(paste("Value ~",       cov, "+ (1 | pat)"))
+    lrt <- anova(
+      lmer(f_full, data = df_base, REML = FALSE),
+      lmer(f_wo,   data = df_base, REML = FALSE)
+    )
+    lrt$`Pr(>Chisq)`[2]
+  }) -> p_adj_cov
+  data.frame(Parameter = param, setNames(as.list(p_adj_cov), covariates))
+}) %>% bind_rows()
+
+print(lmm_cov_each)
+# write_csv(lmm_cov_each, file.path(out_dir, "LMM_robustness_covariates.csv"))
+
+# ========================================================================
+# Robustness check 2:
+# PATIENT-LABEL PERMUTATION TEST for all 26 parameters
+# Confirmatory check given the small number of independent units.
+# Shuffles which patients are DCF+/WFA+ (never at the cell level, since
+# ident is completely confounded with patient by design), refits the same
+# LMM used for the primary test, and builds an empirical null distribution
+# of the LRT statistic. Makes no asymptotic chi-square assumption, so it
+# sidesteps the small-cluster-count anti-conservatism seen with LRT.
+# NOTE: computationally expensive (~5 min with parallel workers).
+# ========================================================================
+
+library(future.apply)
+plan(multisession, workers = max(1, parallel::detectCores() - 2))
+
+get_lrt_stat <- function(df_p) {
+  m_full <- lmer(Value ~ ident + (1 | pat), data = df_p, REML = FALSE)
+  m_null <- lmer(Value ~ 1 + (1 | pat), data = df_p, REML = FALSE)
+  anova(m_full, m_null)$Chisq[2]
+}
+
+permutation_test_full <- function(param, df, n_perm = 2000) {
+  df_p <- df[, c(param, "ident", "pat")] %>% drop_na()
+  colnames(df_p)[1] <- "Value"
+  pat_ident <- df_p %>% dplyr::distinct(pat, ident)
+  pat_ids   <- pat_ident$pat
+  obs_group <- pat_ident$ident
+
+  obs_stat <- get_lrt_stat(df_p)
+  perm_stats <- replicate(n_perm, {
+    shuffled <- sample(obs_group)
+    df_perm <- df_p
+    df_perm$ident <- shuffled[match(df_p$pat, pat_ids)]
+    get_lrt_stat(df_perm)
+  })
+  p_perm <- (sum(perm_stats >= obs_stat) + 1) / (n_perm + 1)
+  data.frame(Parameter = param, obs_LRT_chisq = obs_stat, p_perm = p_perm)
+}
+
+perm_results_all <- future_lapply(
+  param_names, permutation_test_full,
+  df = df_mixed_model, n_perm = 5000,
+  future.seed = 42
+) %>%
+  bind_rows() %>%
+  mutate(p_perm.adj.fdr = p.adjust(p_perm, method = "BH")) %>%
+  arrange(p_perm.adj.fdr)
+
+plan(sequential)   # release worker processes
+
+print(perm_results_all)
+write_csv(perm_results_all, file.path(out_dir, "permutation_all_26_params.csv"))
+
+# ============================================================
+# FINAL SUPPLEMENTARY TABLE:
+# master LMM table + covariate-adjusted results (significant
+# params only) + permutation p/q values (all 26 params)
+# Rows follow lmm_results order (sorted by p.adj.fdr)
+# ============================================================
+
+final_table <- lmm_results %>%
+  # permutation robustness (all 26 params)
+  left_join(
+    perm_results_all %>% dplyr::select(Parameter, p_perm, p_perm.adj.fdr),
+    by = "Parameter"
+  ) %>%
+  # covariate-adjusted results (significant params only; NA elsewhere)
+  left_join(
+    lmm_cov_results %>%
+      dplyr::select(
+        Parameter,
+        est_adj_dcf_minus_wfa = est_dcf_minus_wfa_adj,
+        CI95_lower_adj        = CI95_lower_adj,
+        CI95_upper_adj        = CI95_upper_adj,
+        p_adj_cov             = p_lrt_adj,
+        p_adj_cov.fdr         = p_lrt_adj.fdr,    
+        singular_adj          = singular_adj
+      ),
+    by = "Parameter"
+  )
+
+# Sanity checks: 26 rows, covariate adjustment for the significant
+# parameters only, permutation p-values for all parameters
+stopifnot(nrow(final_table) == 26)
+sum(!is.na(final_table$est_adj_dcf_minus_wfa))   # should be 5
+sum(is.na(final_table$p_perm))                    # should be 0
+
+print(final_table)
+
+# 1) Format for the manuscript
+final_table_ms <- final_table %>%
+  dplyr::select(
+    Parameter, ICC, singular,
+    emmean_DCF, emmean_WFA,
+    est_dcf_minus_wfa, CI95_lower, CI95_upper,
+    p_lrt, p.adj.fdr,
+    p_perm, p_perm.adj.fdr,                        # <- NEW
+    est_adj_dcf_minus_wfa, CI95_lower_adj, CI95_upper_adj,
+    p_adj_cov, p_adj_cov.fdr                       # <- NEW
+  ) %>%
+  mutate(
+    Parameter = param_dict[Parameter],
+
+    `Estimate (DCF-WFA) [95% CI]` = sprintf(
+      "%.2f [%.2f; %.2f]",
+      est_dcf_minus_wfa, CI95_lower, CI95_upper
+    ),
+    `Estimate adjusted (DCF-WFA) [95% CI]` = ifelse(
+      is.na(est_adj_dcf_minus_wfa), "",
+      sprintf("%.2f [%.2f; %.2f]",
+              est_adj_dcf_minus_wfa, CI95_lower_adj, CI95_upper_adj)
+    ),
+
+    across(c(ICC, emmean_DCF, emmean_WFA), ~round(.x, 2)),
+    across(c(p_lrt, p.adj.fdr, p_perm, p_perm.adj.fdr,
+             p_adj_cov, p_adj_cov.fdr), ~round(.x, 4)),   # <- UPDATED
+
+    est_dcf_minus_wfa = NULL, CI95_lower = NULL, CI95_upper = NULL,
+    est_adj_dcf_minus_wfa = NULL, CI95_lower_adj = NULL, CI95_upper_adj = NULL
+  ) %>%
+  relocate(`Estimate (DCF-WFA) [95% CI]`, .after = emmean_WFA) %>%
+  relocate(`Estimate adjusted (DCF-WFA) [95% CI]`, .before = p_adj_cov)
+
+print(final_table_ms)
+
+# 2) Publication column names
+# (FDR-adjusted values are reported as q throughout the manuscript)
+names(final_table_ms) <- c(
+  "Parameter",
+  "ICC", "Singular fit",
+  "EM mean DCF+", "EM mean WFA+",
+  "Estimate (DCF-WFA) [95% CI]",
+  "p", "q (FDR)",
+  "p (permutation)", "q (permutation)",           # <- q
+  "Estimate adjusted (DCF-WFA) [95% CI]",
+  "p (covariate-adjusted)", "q (covariate-adjusted)"   # <- q
+)
+
+# 3) Export
+write_excel_csv(final_table_ms, file.path(out_dir, "Supplement_master_table.csv"), na = "")
+```
+
+## 1.4: Plot parameters after LMM
+
+1.  Dataset reshaped to long format (one row per cell and parameter)
+2.  A reusable plotting function renders each parameter as a violin plot
+    with jittered single-cell points and a median bar
+    (`plot_ephys_params`).
+3.  Significance stars are taken from the LMM results; non-significant
+    comparisons are hidden.
+4.  A selection of 12 parameters was visualized (**Fig. 1C**;
+    `Fig_1C_Ephys_custom_parameters.pdf`).
+
+```{r}
+# ========================================================================
+# FIGURES & DESCRIPTIVES 
+# Stars now from lmm_results (LMM + LRT + FDR)
+# df_long is pivoted from df_int, so each
+# panel shows every cell with a value for that parameter.
+# ========================================================================
+
+df_long <- df_int %>%
+  pivot_longer(cols = all_of(param_names),
+               names_to = "Parameter", values_to = "Value")
+
+plot_ephys_params <- function(df_long, stat_anno, parameters_to_plot) {
+  parameters_to_plot <- factor(parameters_to_plot,
+                               levels = parameters_to_plot, ordered = TRUE)
+  df_plot <- df_long %>%
+    filter(Parameter %in% parameters_to_plot) %>%
+    mutate(Parameter = factor(Parameter, levels = parameters_to_plot, ordered = TRUE))
+
+  y_positions <- df_plot %>%
+    group_by(Parameter) %>%
+    summarize(y.position = max(Value, na.rm = TRUE) +
+                0.15 * abs(max(Value, na.rm = TRUE)), .groups = "drop")
+
+  stat_anno <- stat_anno %>%
+    filter(Parameter %in% as.character(parameters_to_plot)) %>%
+    left_join(y_positions, by = "Parameter") %>%
+    mutate(group1 = "DCF+", group2 = "WFA+", label = p.adj.signif)
+
+  ggplot(df_plot, aes(x = ident, y = Value, color = ident)) +
+    coord_cartesian(clip = "off") +
+    geom_jitter(width = 0.1, size = 0.15, alpha = 0.8, na.rm = TRUE) +
+    geom_violin(width = 0.7, trim = TRUE, alpha = 0.25,
+                linewidth = 0.25, na.rm = TRUE) +
+    stat_summary(fun = median, fun.min = median, fun.max = median,
+             geom = "errorbar", width = 0.2,
+             linewidth = 0.5, color = "black", na.rm = TRUE) +
+    stat_pvalue_manual(stat_anno, label = "label", tip.length = 0.01,
+                       size = 3, hide.ns = TRUE) +
+    scale_color_manual(values = my_colors) +
+    facet_wrap(~factor(Parameter, levels = parameters_to_plot),
+               scales = "free_y", ncol = 3,
+               labeller = as_labeller(param_dict), drop = FALSE, as.table = TRUE) +
+    labs(title = NULL, x = NULL, y = NULL) +
+    theme_classic(base_size = 14) +
+    theme(
+      panel.grid = element_blank(),
+      axis.line = element_line(color = "black", linewidth = 0.3),   
+      axis.ticks = element_line(linewidth = 0.3),                  
+      axis.text.x = element_text(angle = 45, vjust = 1, hjust = 1, size = 6),
+      axis.text.y = element_text(size = 6, color = "black"),
+      axis.text = element_text(color = "black"),
+      strip.background = element_blank(),
+      strip.text = element_text(size = 8, face = "plain"),
+      legend.position = "none",
+      plot.margin = margin(t = 15, r = 5, b = 5, l = 5)
+    )
+}
+
+# Stars/labels come from the LMM results
+custom_params <- c(
+  "ap_width", "ap_amp", "fAHP_amp", "ap_thresh",
+  "freq_max", "rheobase", "f_i_slope", "isi_adapt",
+  "sag_ratio", "CC_Rm", "CC_tau", "RMP"
+)
+
+p_custom <- plot_ephys_params(df_long, lmm_results, custom_params)
+print(p_custom)
+save_fig(p_custom, "Fig_1C_Ephys_custom_parameters", w = 280/96, h = 540/96, dev = "pdf")
+```
+
+## 1.5: Exploratory analysis of the influence of clinical covariates on electrophysiological parameters
+
+1.  For each clinical covariate (age, sex, pathology, clinic, area),
+    per-parameter LMMs with the covariate added to the primary model
+    tested by LRT against the identification-only model, FDR-corrected
+    across parameters (`LMM_clinical_covariates_FDR.csv`,
+    `LMM_clinical_covariates_long.csv`).
+2.  An exploratory linear regression of input resistance on age computed
+    and plotted (printed); parameters can be exchanged
+3.  The covariate analysis was extended with effect sizes (Cohen's f²
+    from the marginal R² difference, plus fit diagnostics: singularity,
+    cells/patients per level).
+4.  f² effect sizes (parameters × covariates) visualized as heatmaps
+    with FDR significance stars, once data-driven and once with a fixed
+    scale anchored at Cohen's benchmarks (**Fig. S2**;
+    `Fig_S2_Covariate_f2_heatmap.pdf`,
+    `Fig_S2_Covariate_f2_heatmap_scaled_for_total.pdf`).
+5.  Descriptives computed for the largest effects: age trends for
+    rheobase and clinic-level estimated marginal means for RMP
+    (printed).
+6.  Formatted and raw covariate results exported as supplementary tables
+    (`LMM_clinical_covariates_f2_long.csv`,
+    `LMM_clinical_covariates_raw.csv`,
+    `LMM_clinical_covariates_f2_wide.csv`).
+
+```{r}
+# ============================================================
+# A. EXPLORATORY ANALYSIS: CLINICAL COVARIATES
+# Do patient-level covariates influence ephys parameters?
+#
+# For each covariate separately:
+#   Value ~ covariate + ident + (1 | pat)
+# vs.
+#   Value ~ ident + (1 | pat)
+#
+# LRT p-values are FDR-corrected across the parameters,
+# separately for each covariate.
+# ============================================================
+
+covariates <- c("age", "sex", "patho", "clinic", "area")
+
+cov_results <- lapply(covariates, function(cov) {
+
+  results <- lapply(param_names, function(param) {
+
+    # Keep only variables needed for this analysis
+    df_p <- df_mixed_model[, c(param, "ident", "pat", cov)] %>%
+      drop_na()
+
+    colnames(df_p)[1] <- "Value"
+
+    # Correct variable types
+    if (cov == "age") {
+      df_p$age <- as.numeric(df_p$age)
+    } else {
+      df_p[[cov]] <- factor(df_p[[cov]])
+    }
+
+    # DCF+ as reference group
+    df_p$ident <- factor(
+      df_p$ident,
+      levels = c("DCF+", "WFA+")
+    )
+
+    # Full model: covariate + identification
+    m_full <- lmer(
+      as.formula(
+        paste("Value ~", cov, "+ ident + (1 | pat)")
+      ),
+      data = df_p,
+      REML = FALSE
+    )
+
+    # Reduced model: identification only
+    m_null <- lmer(
+      Value ~ ident + (1 | pat),
+      data = df_p,
+      REML = FALSE
+    )
+
+    # Likelihood-ratio test
+    lrt <- anova(m_full, m_null)
+
+    data.frame(
+      Parameter = param,
+      LRT_chisq = lrt$Chisq[2],
+      df = lrt$Df[2],
+      p_raw = lrt$`Pr(>Chisq)`[2]
+    )
+  }) %>%
+    bind_rows()
+
+  # BH-FDR correction across the parameters, per covariate
+  results %>%
+    mutate(
+      p_FDR = p.adjust(p_raw, method = "BH"),
+      Covariate = cov
+    )
+}) %>%
+  bind_rows()
+
+# ============================================================
+# Long-format results
+# ============================================================
+
+print(cov_results)
+
+# ============================================================
+# Wide summary table:
+# one row per parameter,
+# raw p and FDR p for each covariate
+# ============================================================
+
+cov_p_table <- cov_results %>%
+  dplyr::select(Parameter, Covariate, p_raw, p_FDR) %>%
+  tidyr::pivot_wider(
+    names_from = Covariate,
+    values_from = c(p_raw, p_FDR),
+    names_glue = "{Covariate}_{.value}"
+  ) %>%
+  arrange(Parameter)
+
+print(cov_p_table)
+
+
+# ============================================================
+# Save results
+# ============================================================
+
+write_csv(
+  cov_p_table,
+  file.path(out_dir, "LMM_clinical_covariates_FDR.csv")
+)
+
+write_csv(
+  cov_results,
+  file.path(out_dir, "LMM_clinical_covariates_long.csv")
+)
+
+# ============================================================
+# Exploratory single-case check: parameter vs. age (exchange parameter)
+# Simple linear regression (cell level, no mixed structure)
+# ============================================================
+
+par_correlation <- "CC_Rm"
+
+# Prepare data
+df_age <- df_mixed_model %>%
+  dplyr::select(all_of(c(par_correlation, "age", "pat"))) %>%
+  drop_na() %>%
+  mutate(age = as.numeric(age))
+
+# Linear regression
+lm_ap_param_age <- lm(
+  as.formula(paste(par_correlation, "~ age")),
+  data = df_age
+)
+
+# Regression summary
+summary(lm_ap_param_age)
+
+# Coefficient table
+coef(summary(lm_ap_param_age))
+
+# Extract statistics
+coef_age <- coef(summary(lm_ap_param_age))["age", "Estimate"]
+p_age    <- coef(summary(lm_ap_param_age))["age", "Pr(>|t|)"]
+r2       <- summary(lm_ap_param_age)$r.squared
+
+# Annotation with slope, R^2 and p
+label_text <- sprintf(
+  "Slope = %.5f\nR² = %.4f\np = %.3f",
+  coef_age, r2, p_age
+)
+
+# Scatter plot with regression line and statistics annotation
+ggplot(df_age, aes(x = age, y = .data[[par_correlation]])) +
+  geom_point(alpha = 0.5) +
+  geom_smooth(
+    method = "lm",
+    formula = y ~ x,
+    se = TRUE
+  ) +
+  annotate(
+    "text",
+    x = Inf, y = Inf,
+    label = label_text,
+    hjust = 1.1, vjust = 1.2,
+    size = 4
+  ) +
+  labs(
+    x = "Age (years)",
+    y = par_correlation,
+    title = paste(par_correlation, "versus age")
+  ) +
+  theme_classic()
+
+# ============================================================
+# B. COVARIATE ANALYSIS EXTENDED WITH EFFECT SIZE f²
+#
+# For each covariate separately:
+#   Value ~ covariate + ident + (1 | pat)
+# vs.
+#   Value ~ ident + (1 | pat)
+#
+# LRT p: FDR across the parameters, per covariate
+# Effect size: Cohen's f² from marginal R² difference
+#   f² = (R²_full − R²_reduced) / (1 − R²_full)
+# Plus per-fit diagnostics: singularity, sample sizes,
+# and minimum number of patients per covariate level.
+# ============================================================
+library(lme4)
+library(lmerTest)
+library(emmeans)
+library(MuMIn)
+library(performance)
+
+covariates <- c("age", "sex", "clinic", "area")
+
+cov_results_raw <- lapply(covariates, function(cov) {
+
+  results <- lapply(param_names, function(param) {
+    
+    # Keep only variables needed; correct types
+    df_p <- df_mixed_model[, c(param, "ident", "pat", cov)] %>%
+      drop_na()
+    colnames(df_p)[1] <- "Value"
+
+    if (cov == "age") {
+      df_p$age <- as.numeric(df_p$age)
+    } else {
+      df_p[[cov]] <- factor(df_p[[cov]])
+    }
+    df_p$ident <- factor(df_p$ident, levels = c("DCF+", "WFA+"))
+
+    # Full vs. reduced model, LRT
+    m_full <- lme4::lmer(as.formula(paste("Value ~", cov, "+ ident + (1 | pat)")),
+                         data = df_p, REML = FALSE)
+    m_null <- lme4::lmer(Value ~ ident + (1 | pat),
+                         data = df_p, REML = FALSE)
+
+    lrt <- lmtest::lrtest(m_null, m_full)
+
+    # Effect size: Cohen's f² from marginal R² (Nakagawa) difference
+    R2_full <- performance::r2_nakagawa(m_full)$R2_marginal
+    R2_null <- performance::r2_nakagawa(m_null)$R2_marginal
+
+    f2 <- (R2_full - R2_null) / (1 - R2_full)
+    if (!is.finite(f2) || f2 < 0) f2 <- 0
+
+    # --- Occupancy & singularity diagnostics per fit ---
+    sing <- lme4::isSingular(m_full)
+    n_pat     <- dplyr::n_distinct(df_p$pat)
+    n_cells   <- nrow(df_p)
+    n_levels  <- if (cov == "age") NA else dplyr::n_distinct(df_p[[cov]])
+    # smallest number of patients per covariate level (factors only)
+    min_pat_per_level <- if (cov == "age") NA else
+      df_p %>% distinct(pat, .data[[cov]]) %>%
+        count(.data[[cov]]) %>% pull(n) %>% min()
+
+    data.frame(
+      Parameter = param,
+      LRT_chisq = lrt$Chisq[2],
+      df        = lrt$Df[2],
+      p_raw     = lrt$`Pr(>Chisq)`[2],
+      f2        = f2,
+      dR2_marg  = R2_full - R2_null,
+      singular  = sing,
+      n_cells   = n_cells,
+      n_pat     = n_pat,
+      n_levels  = n_levels,
+      min_pat_per_level = min_pat_per_level
+    )
+  }) %>%
+    bind_rows()
+
+  results %>%
+    mutate(
+      Covariate = cov
+  )
+}) %>%
+  bind_rows()
+
+# FDR correction within each covariate, significance flag
+cov_results <- cov_results_raw %>%
+  group_by(Covariate) %>%
+  mutate(p_FDR = p.adjust(p_raw, method = "BH")) %>%
+  ungroup() %>%
+  mutate(signif_fdr = p_FDR < 0.05)
+
+# ============================================================
+# C. HEATMAP: f² (parameters × covariates), star = FDR q < 0.05
+# ============================================================
+library(pheatmap)
+
+# --- f² matrix in custom order (display order of covariates) ---
+cov_order <- c("sex", "age", "clinic","area") 
+
+# --- parameter order (biological interpretability) ---
+custom_order <- c(
+  "ap_amp", "ap_width", "ap_rise", "ap_decay",
+  "ap_upstroke", "ap_downstroke", "ap_UDR",
+  "fAHP_amp", "fAHP_time", "ap_thresh",
+  "freq_max", "f_i_slope", "rheobase", "onset_lat",
+  "isi_first", "isi_avg", "isi_cv", "isi_adapt",
+  "amp_cv", "amp_adapt",
+  "RMP", "CC_tau", "CC_Rm", "sag_ratio", "sag_amp", "sag_tau2"
+)
+
+mat_f2 <- cov_results %>%
+  dplyr::filter(Parameter %in% custom_order, Covariate %in% cov_order) %>%
+  dplyr::select(Parameter, Covariate, f2) %>%   
+  tidyr::pivot_wider(names_from = Covariate, values_from = f2) %>%
+  tibble::column_to_rownames("Parameter") %>%
+  as.matrix()
+
+mat_f2 <- mat_f2[custom_order, cov_order]
+
+# --- Significance stars as display_numbers ---
+mat_stars <- cov_results %>%
+  dplyr::filter(Parameter %in% custom_order, Covariate %in% cov_order) %>%
+  dplyr::select(Parameter, Covariate, p_FDR) %>%
+  tidyr::pivot_wider(names_from = Covariate, values_from = p_FDR) %>%
+  tibble::column_to_rownames("Parameter") %>%
+  as.matrix()
+
+mat_stars <- mat_stars[custom_order, cov_order]
+mat_stars <- ifelse(!is.na(mat_stars) & mat_stars < 0.05, "*", "")
+
+# --- Color: scico "roma" (sequential, direction reversed;
+# f² >= 0, so a one-sided scale is appropriate) ---
+color_palette_f2 <- scico(n = 100, palette = "roma", direction = -1)
+mat_f2_named <- mat_f2
+rownames(mat_f2_named) <- param_dict[custom_order]
+
+# Publication labels for covariates
+cov_labels <- c(area = "brain area", clinic = "resection site",
+                age = "age", sex = "sex")
+labels_col <- unname(cov_labels[cov_order])   
+
+# Version 1: data-driven color scale
+heat_cov <- pheatmap(
+  mat_f2_named,
+  cluster_rows = FALSE,
+  cluster_cols = FALSE,
+  show_colnames = TRUE,
+  show_rownames = TRUE,
+  fontsize = 8,                 
+  fontsize_row = 8,
+  fontsize_col = 8,             
+  color = color_palette_f2,
+  border_color = "grey80",
+  display_numbers = mat_stars,
+  fontsize_number = 8,
+  number_color = "black",
+  labels_col = labels_col,  
+  angle_col = 45
+)
+
+save_fig(heat_cov, "Fig_S2_Covariate_f2_heatmap",
+         w = 360/96, h = 460/96)
+
+# Version 2: fixed color scale anchored at Cohen's benchmarks
+# f2 = 0.02 (small), 0.15 (medium), 0.35 (large)
+breaks_f2 <- seq(0, 0.35, length.out = 101)   # 101 breaks for 100 colors
+legend_f2 <- c(0, 0.02, 0.15, 0.35)           # labels at the benchmarks only
+
+heat_cov <- pheatmap(
+  mat_f2_named,
+  cluster_rows = FALSE,
+  cluster_cols = FALSE,
+  show_colnames = TRUE,
+  show_rownames = TRUE,
+  fontsize = 8,                 
+  fontsize_row = 8,
+  fontsize_col = 8,             
+  color = color_palette_f2,
+  breaks = breaks_f2,        # fixed scale instead of data-driven
+  legend_breaks = legend_f2,
+  border_color = "grey80",
+  display_numbers = mat_stars,
+  fontsize_number = 8,
+  number_color = "black",
+  labels_col = labels_col,  
+  angle_col = 45
+)
+
+save_fig(heat_cov, "Fig_S2_Covariate_f2_heatmap_scaled_for_total",
+         w = 360/96, h = 460/96)
+
+# ============================================================
+# D. DESCRIPTIVES FOR THE LARGEST EFFECTS
+# Post hoc statistics for parameter x covariate combinations
+# with the largest effect sizes
+# ============================================================
+
+# Rheobase x age: slope per year with CI
+m_rheo <- lme4::lmer(rheobase ~ age + ident + (1 | pat),
+                     data = df_mixed_model, REML = FALSE)
+
+emmeans::emtrends(m_rheo, ~ 1, var = "age") %>% confint()
+
+# Age centered at 40 years
+df_mixed_model$age_dec <- (as.numeric(df_mixed_model$age) - 40) 
+m_rheo_dec <- lme4::lmer(rheobase ~ age_dec + ident + (1 | pat),
+                         data = df_mixed_model, REML = FALSE)
+emmeans::emtrends(m_rheo_dec, ~ 1, var = "age_dec") %>% confint()
+
+# RMP x clinic: LMM with clinic as factor, EMMs per level with CI
+m_rmp <- lme4::lmer(RMP ~ clinic + ident + (1 | pat),
+                    data = df_mixed_model, REML = FALSE)
+
+emm_rmp <- emmeans(m_rmp, ~ clinic)
+emm_rmp                                  
+pairs(emm_rmp)                           
+confint(pairs(emm_rmp))    
+
+# Donors per clinic level
+print(df_mixed_model %>%
+  distinct(pat, clinic) %>%
+  count(clinic, name = "n_donors"))
+
+# ============================================================
+# E. SUPPLEMENTARY TABLE:
+# grouped by covariate, parameters in custom order
+# ============================================================
+
+# Helper: round to 2 decimals; "<0.01"/"<0.001" when the rounded
+# value would display as 0.00 (relevant for p-values)
+fmt_num <- function(x) {
+  out <- rep(NA_character_, length(x))
+  ok  <- !is.na(x)
+
+  out[ok & x >= 0.005] <- formatC(x[ok & x >= 0.005],
+                                  digits = 2, format = "f")
+  out[ok & x < 0.005 & x >= 0.0005] <- "<0.01"
+  out[ok & x < 0.0005] <- "<0.001"
+  out
+}
+
+# Helper: round to 2 decimals; "<0.01" when the rounded
+# value would display as 0.00
+fmt_chisq <- function(x) {
+  out <- rep(NA_character_, length(x))
+  ok  <- !is.na(x)
+  out[ok & x >= 0.005] <- formatC(x[ok & x >= 0.005],
+                                  digits = 2, format = "f")
+  out[ok & x < 0.005] <- "<0.01"
+  out
+}
+
+# Display order of covariates (internal names) and parameters
+covariate_order <- c("sex", "age", "clinic", "area")
+
+# Formatted table: covariate groups first, then parameters in custom order
+cov_table <- cov_results %>%
+  mutate(
+    Covariate_f = factor(Covariate, levels = covariate_order),
+    Parameter_f = factor(Parameter, levels = custom_order)
+  ) %>%
+  arrange(Covariate_f, Parameter_f) %>%
+  transmute(
+    `Parameter`          = param_dict[Parameter],
+    `Covariate`          = as.character(Covariate_f),
+    `Singular fit`       = ifelse(singular, "yes", "no"),
+    `LRT chi-square`     = fmt_chisq(LRT_chisq),
+    `p value`            = fmt_num(p_raw),
+    `q value (FDR)`      = fmt_num(p_FDR),
+    `Significant (FDR)`  = ifelse(signif_fdr, "yes", "no"),
+    `Cohen's f2`         = fmt_num(f2),
+    `Marginal R2 change` = fmt_num(dR2_marg)
+  )
+
+write_csv(cov_table,
+          file.path(out_dir, "LMM_clinical_covariates_f2_long.csv"))
+
+# Raw (unformatted) version for programmatic use
+write_csv(cov_results,
+          file.path(out_dir, "LMM_clinical_covariates_raw.csv"))
+
+# Wide table: one row per parameter, f² / dR² / raw p / FDR p per covariate
+cov_p_table <- cov_results %>%
+  dplyr::select(Parameter, Covariate, f2, dR2_marg, p_raw, p_FDR) %>%
+  tidyr::pivot_wider(
+    names_from = Covariate,
+    values_from = c(f2, dR2_marg, p_raw, p_FDR),
+    names_glue = "{Covariate}_{.value}"
+  ) %>%
+  dplyr::select(Parameter, paste0(rep(cov_order, each = 4),
+                                  c("_f2", "_dR2_marg", "_p_raw", "_p_FDR"))) %>%
+  arrange(match(Parameter, custom_order))
+
+write_csv(cov_p_table, file.path(out_dir, "LMM_clinical_covariates_f2_wide.csv"))
+```
+
+# 2: Assessing dimensionality of the parameter space
+
+## 2.1: PCA (Principal component analysis)
+
+1.  PCA was performed on the z-scored dataset.
+2.  Variance explained by each principal component was computed.
+3.  The Kaiser criterion was applied (eigenvalues \> 1).
+4.  A cumulative scree plot was generated (**Fig. 2A**).
+5.  Variable contributions to the first six principal components were
+    visualized as bar plots (**Fig. S2B**).
+
+```{r}
+# ============================================================
+# PCA ANALYSIS
+# ============================================================
+
+# --- Run PCA (scaled variables) ---
+pca_results <- prcomp(df_dbl, scale. = TRUE)
+
+# Flip signs for interpretability consistency
+pca_results$rotation <- -1 * pca_results$rotation
+pca_results$x <- -1 * pca_results$x
+
+# --- Variance explained ---
+var_explained <- pca_results$sdev^2 / sum(pca_results$sdev^2)
+cum_var_explained <- cumsum(var_explained)
+
+scree <- data.frame(
+  PC = seq_along(var_explained),
+  Variance = var_explained,
+  CumulativeVariance = cum_var_explained
+)
+
+# --- Eigenvalues (Kaiser criterion) ---
+eigenvalues <- pca_results$sdev^2
+
+pca_df <- data.frame(
+  PC = seq_along(var_explained),
+  Variance = var_explained,
+  CumulativeVariance = cum_var_explained,
+  EigenValue = eigenvalues
+)
+
+kaiser_components <- eigenvalues[eigenvalues > 1]
+
+# ============================================================
+# Scree plot (cumulative variance)
+# ============================================================
+
+p_scree <- ggplot(scree, aes(x = PC, y = CumulativeVariance)) +
+  geom_col(fill = "grey70", width = 0.8) +
+  geom_hline(yintercept = 0.8,
+             linetype = "dashed",
+             linewidth = 0.3) +
+  scale_y_continuous(limits = c(0, 1),
+                     breaks = seq(0, 1, by = 0.2)) +
+  scale_x_continuous(limits = c(1, 20),
+                     breaks = seq(0, 20, by = 5)) +
+  labs(x = "Principal Component",
+       y = "Cumulative Variance Explained") +
+  theme_classic2() +
+  theme(
+    axis.text = element_text(size = 6, color = "black"),
+    axis.title = element_text(size = 8, color = "black"),
+    axis.line = element_line(color = "black"),
+    axis.ticks = element_line(color = "black")
+  )
+
+print(p_scree)
+
+save_fig(p_scree,
+         "Fig_2A_Cumulative_Scree_Plot",
+         w = 125/96,
+         h = 220/96)
+
+# ============================================================
+# PCA loadings / variable contributions
+# ============================================================
+
+library(FactoMineR)
+library(factoextra)
+library(gridExtra)
+
+# Contributions per variable
+var_contrib <- get_pca_var(pca_results)$contrib
+
+# --- Plot top contributors per PC ---
+plots <- list()
+
+for (i in 1:6) {
+
+  plots[[i]] <- fviz_contrib(
+    pca_results,
+    choice = "var",
+    axes = i,
+    top = 10
+  ) +
+    ggtitle(paste("PC", i)) +
+    theme(
+      plot.title = element_text(hjust = 0.5, size = 8),
+      panel.grid = element_blank(),
+      panel.background = element_blank(),
+      axis.line = element_line(color = "black"),
+      axis.text = element_text(size = 6, color = "black"),
+      axis.title = element_text(size = 8, color = "black"),
+      axis.ticks = element_line(linewidth = 0.3)
+    )
+}
+
+# Arrange panels
+p_pca_loadings <- grid.arrange(grobs = plots, nrow = 2, ncol = 3)
+
+# Save figure
+ggsave(
+  filename = file.path(out_dir, "Suppl_Fig_2B_PCA_loadings.eps"),
+  plot = p_pca_loadings,
+  width = 500/96,
+  height = 350/96,
+  units = "in",
+  device = "eps"
+)
+
+# ============================================================
+# Export PCA summary table
+# ============================================================
+
+write_csv(
+  pca_df,
+  file.path(out_dir, "Suppl_Fig_2A_PCA_results.csv")
+)
+```
+
+# 3.: Clustering, using different methods.
+
+- 3.1 Unsupervised hierarchircal clustering
+- 3.2 Cluster stability check
+- 3.3 Cluster quality check
+- 3.4 Stacked plots DCF vs WFA per Cluster
+- 3.5 Chi-Square test DCF vs WFA -\> sampling per Cluster
+- 3.6 group comparison with FSI-only
+
+## 3.1: Hierarchical clustering
+
+- Unsupervised hierarchical clustering to identify structure in the
+  electrophysiological parameter space.
+- Pairwise distances computed using Manhattan distance, hierarchical
+  clustering using Ward's linkage (ward.D2).
+- Cluster stability and optimal cluster number assessed using silhouette
+  analysis (k = 2–6); the 2-cluster solution was used as the primary
+  solution (**Fig. S2C**; `silhouette_scores.csv`).
+- The dendrogram of the primary solution was visualized with
+  cluster-specific color coding (**Fig. 2B**).
+- A parameter-by-cell heatmap was generated using z-scored
+  electrophysiological features, with cells ordered by the hierarchical
+  clustering and parameters following a biologically informed sequence
+  for interpretability (**Fig. 2B heatmap**; `Fig_2B_Heatmap`).
+
+```{r}
+# ========================================================================
+# Hierarchical clustering
+# ========================================================================
+
+library(cluster)
+library(dendextend)
+library(pheatmap)
+library(scico)
+library(scales)
+library(grid)
+
+# --- Standardization -----------------------------------------------------
+df_scale <- scale(df_dbl)
+
+# --- Distance matrix -----------------------------------------------------
+# Manhattan distance for robustness to outliers
+d <- dist(df_scale, method = "manhattan")
+
+# Hierarchical clustering (Ward linkage)
+hc <- hclust(d, method = "ward.D2")
+
+# ========================================================================
+# SILHOUETTE ANALYSIS (k = 2–6)
+# ========================================================================
+
+sil_scores <- data.frame(k = 2:6, avg_silhouette = NA)
+
+for (k in 2:6) {
+
+  clust_level <- cutree(hc, k = k)
+  sil <- silhouette(clust_level, d)
+
+  sil_scores$avg_silhouette[k - 1] <- mean(sil[, 3])
+
+  # --- plot (interactive view) ---
+  plot(sil,
+       main = paste0("Silhouette Plot – ", k, " Clusters"),
+       border = NA)
+
+  # --- export ---
+  png(
+    file.path(out_dir,
+              paste0("Suppl_Fig_2C_Silhouette_", k, "_clusters.png")),
+    width = 800,
+    height = 600,
+    res = 150
+  )
+
+  plot(sil,
+       main = paste0("Silhouette Plot – ", k, " Clusters"),
+       border = NA)
+
+  dev.off()
+}
+
+print(sil_scores)
+write_csv(sil_scores,
+           file.path(out_dir, "silhouette_scores.csv"))
+
+# ========================================================================
+# CLUSTER ASSIGNMENT (k = 2, primary solution)
+# ========================================================================
+
+k_main <- 2
+hclust_level <- cutree(hc, k = k_main)
+
+# exploratory k=3 subdivision retained for comparison only
+hclust_level_k3 <- cutree(hc, k = 3)
+
+cat("\nCluster sizes (k=2):\n")
+print(table(hclust_level))
+
+# ========================================================================
+# DENDROGRAM VISUALIZATION
+# ========================================================================
+
+dend <- as.dendrogram(hc)
+
+# Cluster color mapping (2-cluster solution)
+cluster_cols_2 <- unname(my_colors[c("2", "1")])
+
+# Cluster color mapping (3-cluster solution)
+cluster_cols_3 <- unname(my_colors[c("2", "1", "3")])
+
+dend_colored <- color_branches(dend, k = k_main, col = cluster_cols_2)
+dend_colored <- set(dend_colored, "labels", NULL)
+
+plot(dend_colored)
+
+pdf(file.path(out_dir, "Fig_2B_Cluster_Dendrogram_B.pdf"),
+    width = 430/96,
+    #width = 300/96,
+    height = 240/96)
+
+plot(dend_colored, cex = 0.5)
+
+dev.off()
+
+# # Color the branches based on 2 clusters
+# hclust_level <- cutree (hc, k=2)
+# dend <- as.dendrogram(hc)
+# cluster_cols_2 <- unname(my_colors[c("2", "1")])
+# dend_colored <- color_branches(dend, k = 2, col=cluster_cols_2)
+# dend_colored <- set(dend_colored, "labels", NULL)
+# plot(dend_colored)
+# hclust_level <- cutree (hc, k=3)
+
+# ========================================================================
+# HEATMAP: PARAMETERS × CELLS
+# ========================================================================
+
+# --- parameter order (biological interpretability) ----------------------
+custom_order <- c(
+  "ap_amp", "ap_width", "ap_rise", "ap_decay",
+  "ap_upstroke", "ap_downstroke", "ap_UDR",
+  "fAHP_amp", "fAHP_time", "ap_thresh",
+  "freq_max", "f_i_slope", "rheobase", "onset_lat",
+  "isi_first", "isi_avg", "isi_cv", "isi_adapt",
+  "amp_cv", "amp_adapt",
+  "RMP", "CC_tau", "CC_Rm", "sag_ratio", "sag_amp", "sag_tau2"
+)
+
+# Parameters stored as negative values:
+neg_params <- c("sag_amp", "fAHP_amp", "ap_downstroke") 
+
+df_scale_display <- df_scale
+df_scale_display[, neg_params] <- -df_scale_display[, neg_params]
+
+# --- transpose for heatmap (features × cells) --------------------------
+mat_heat <- t(df_scale_display)
+
+# --- rescale each feature to [0,1] for visualization -------------------
+mat_heat_scaled <- t(apply(mat_heat, 1, function(x) rescale(x, to = c(0, 1))))
+
+# --- clustering of columns (cells) --------------------------------------
+row_dist <- dist(mat_heat)
+row_clust <- hclust(row_dist)
+
+# reorder rows by biological sequence
+mat_heat_scaled_ordered <- mat_heat_scaled[custom_order, ]
+
+# --- color palette ------------------------------------------------------
+color_palette <- scico(n = 100, palette = "vik")
+
+# --- heatmap ------------------------------------------------------------
+heat_grob <- pheatmap(
+  mat_heat_scaled_ordered,
+  cluster_rows = FALSE,
+  cluster_cols = hc,
+  treeheight_col = 0,
+  treeheight_row = 0,
+  show_colnames = FALSE,
+  show_rownames = TRUE,
+  fontsize_row = 6,
+  color = color_palette,
+  border_color = NA
+)
+
+save_fig(heat_grob,
+         "Fig_2B_Heatmap",
+         w = 402.2/96,
+         h = 180/96)
+```
+
+## 3.2: Cluster stability check
+
+- Cluster solutions (k = 2, k = 3) were compared using mean silhouette
+  and leave-one-out assignment agreement, where each held-out cell was
+  assigned the cluster of its nearest training cell.
+- Cluster-level stability was assessed by bootstrap resampling (500
+  replicates), matching bootstrap clusters to the original solution via
+  maximum overlap and computing Jaccard indices.
+- Per-cell stability under the k = 3 solution was accumulated across
+  bootstrap replicates; low-stability cells were interpreted as a
+  transition zone between clusters rather than a discrete subtype
+  (**Fig. S3**).
+- Donor composition per cluster was assessed to rule out donor-driven
+  clustering (**Fig. S3**).
+- The association between identification group (DCF+/WFA+) and the
+  primary k = 2 solution was re-tested with chi-square and Fisher's
+  exact tests.
+- Summary metrics and per-cell stability were exported
+  (`cluster_validation_k2_vs_k3.csv`, `cell_stability_k3.csv`) and
+  visualized as grouped bars and proportional donor-composition plots
+  (**Fig. S3D–G**).
+
+```{r}
+# ========================================================================
+# CLUSTER VALIDATION: k=2 vs k=3
+# 1. Silhouette k=2,3 | 2. LOOCV assignment agreement k=2,3 |
+# 3. Bootstrap Jaccard stability | 4. Per-cell stability (k=3) |
+# 5. Donor spread | 6. DCF/WFA association under k=2
+# ========================================================================
+
+library(cluster)
+library(dplyr)
+library(tidyr)
+
+set.seed(260925)
+
+n <- nrow(df_scale)
+k_values <- c(2, 3)
+
+# ---------------------------------------------------------------
+# 0. HELPER: bijective label matching between two cluster solutions
+#    cutree() label IDs are arbitrary per call, so comparing cluster
+#    labels across two separate hclust() runs (e.g. bootstrap re-fits)
+#    requires matching labels first. 
+# ---------------------------------------------------------------
+combinat_perms <- function(v) {
+  if (length(v) == 1) return(list(v))
+  out <- list()
+  for (i in seq_along(v)) {
+    rest <- combinat_perms(v[-i])
+    for (r in rest) out[[length(out) + 1]] <- c(v[i], r)
+  }
+  out
+}
+
+best_bijective_map <- function(new_labels, ref_labels, k) {
+  # returns a named lookup vector: new_label (as character) -> ref_label
+  tab <- table(factor(new_labels, levels = 1:k), factor(ref_labels, levels = 1:k))
+  best_score <- -1
+  best_perm <- 1:k
+  for (p in combinat_perms(1:k)) {
+    score <- sum(diag(tab[, p, drop = FALSE]))
+    if (score > best_score) {
+      best_score <- score
+      best_perm <- p
+    }
+  }
+  setNames(best_perm, 1:k)
+}
+
+# ---------------------------------------------------------------
+# 1. SILHOUETTE for k=2 and k=3 (side by side)
+# ---------------------------------------------------------------
+sil_compare <- sapply(k_values, function(k) {
+  cl <- cutree(hc, k = k)
+  mean(silhouette(cl, d)[, 3])
+})
+names(sil_compare) <- paste0("k=", k_values)
+cat("\n=== Mean silhouette k=2 vs k=3 ===\n")
+print(round(sil_compare, 3))
+
+# ---------------------------------------------------------------
+# 2. LOOCV assignment agreement for k=2 AND k=3 (side by side)
+#    Each cell is left out, the clustering is refit on the remaining
+#    cells, and the left-out cell is assigned the cluster of its
+#    nearest training cell. Agreement with the original solution
+#    is averaged over all cells.
+# ---------------------------------------------------------------
+loocv_stability <- function(k) {
+  original_clusters <- cutree(hc, k = k)
+  loo_assignments <- vector("integer", n)
+
+  for (i in 1:n) {
+    train_data <- df_scale[-i, ]
+    d_train <- dist(train_data, method = "manhattan")
+    hc_train <- hclust(d_train, method = "ward.D2")
+    train_clusters <- cutree(hc_train, k = k)
+
+    left_out_cell <- df_scale[i, , drop = FALSE]
+    d_to_train <- apply(train_data, 1, function(x) sum(abs(x - left_out_cell)))
+    loo_assignments[i] <- train_clusters[which.min(d_to_train)]
+  }
+
+  mean(loo_assignments == original_clusters)
+}
+
+loocv_compare <- sapply(k_values, loocv_stability)
+names(loocv_compare) <- paste0("k=", k_values)
+cat("\n=== LOOCV assignment agreement k=2 vs k=3 (label-matched) ===\n")
+print(round(loocv_compare, 3))
+
+# ---------------------------------------------------------------
+# 3. BOOTSTRAP / JACCARD STABILITY (cluster-level)
+#    Resample cells with replacement, re-cluster, match clusters
+#    to original via max overlap, compute Jaccard per cluster.
+#    NOTE: exact duplicate cells introduced by with-replacement
+#    resampling have zero distance from themselves and will almost
+#    always land in the same bootstrap cluster, which mechanically
+#    inflates apparent stability to some degree.
+# ---------------------------------------------------------------
+B <- 500  # number of bootstrap replicates
+
+jaccard_list <- lapply(k_values, function(k) {
+  original_clusters <- cutree(hc, k = k)
+  jacc <- matrix(NA, nrow = B, ncol = k)
+
+  for (b in 1:B) {
+    idx <- sample(1:n, n, replace = TRUE)  # full-sample bootstrap
+    boot_data <- df_scale[idx, , drop = FALSE]
+    d_boot <- dist(boot_data, method = "manhattan")
+    hc_boot <- hclust(d_boot, method = "ward.D2")
+    boot_clusters <- cutree(hc_boot, k = k)
+
+    # Match bootstrapped clusters to original clusters via max overlap
+    for (j in 1:k) {
+      orig_members <- which(original_clusters == j)
+      # cells sampled >= 1x that belong to original cluster j
+      sampled_orig <- idx %in% orig_members
+      best <- 0
+      for (jb in 1:k) {
+        inter <- sum(sampled_orig & boot_clusters == jb)
+        union <- sum(sampled_orig | boot_clusters == jb)
+        best <- max(best, inter / union)
+      }
+      jacc[b, j] <- best
+    }
+  }
+
+  colMeans(jacc, na.rm = TRUE)
+})
+names(jaccard_list) <- paste0("k=", k_values)
+
+cat("\n=== Bootstrap Jaccard stability (mean per cluster) ===\n")
+print(lapply(jaccard_list, round, 3))
+
+# mean across clusters per k (for manuscript reporting)
+jaccard_mean <- sapply(jaccard_list, mean)
+names(jaccard_mean) <- paste0("k=", k_values)
+cat("\n=== Bootstrap Jaccard (mean across clusters) ===\n")
+print(round(jaccard_mean, 3))
+
+# ---------------------------------------------------------------
+# 4. PER-CELL STABILITY under k=3
+#    Bootstrap labels are mapped onto the original labels via
+#    bijective matching; n_sampled accumulates across all B
+#    replicates, so stability is the share of bootstrap draws in
+#    which a cell retains its original cluster.
+# ---------------------------------------------------------------
+k <- 3
+original_clusters <- cutree(hc, k = k)
+cell_stability <- numeric(n)
+n_sampled <- numeric(n)   # accumulated denominator, one slot per cell
+
+for (b in 1:B) {
+  idx <- sample(1:n, n, replace = TRUE)
+  boot_data <- df_scale[idx, , drop = FALSE]
+  d_boot <- dist(boot_data, method = "manhattan")
+  hc_boot <- hclust(d_boot, method = "ward.D2")
+  boot_clusters <- cutree(hc_boot, k = k)
+
+  # bijective match: bootstrap label -> original label
+  map <- best_bijective_map(boot_clusters, original_clusters[idx], k)
+
+  for (i in unique(idx)) {
+    n_sampled[i] <- n_sampled[i] + 1
+    occurrences <- which(idx == i)
+    lab_boot <- map[as.character(boot_clusters[occurrences[1]])]
+    if (lab_boot == original_clusters[i]) cell_stability[i] <- cell_stability[i] + 1
+  }
+}
+
+cell_stability_k3 <- cell_stability / pmax(n_sampled, 1)
+
+df_cell_stab <- data.frame(
+  cell = df_int$cell,
+  cluster_k3 = original_clusters,
+  stability_k3 = round(cell_stability_k3, 3)
+)
+
+cat("\n=== Per-cell stability (k=3): summary ===\n")
+print(df_cell_stab %>%
+        group_by(cluster_k3) %>%
+        summarise(mean_stability = round(mean(stability_k3), 3),
+                  pct_unstable = round(mean(stability_k3 < 0.75) * 100, 1)))
+
+# Interpretation: cells with low stability form a transition zone
+# between clusters rather than a discrete subtype
+
+# ---------------------------------------------------------------
+# 5. SUBJECT / DONOR SPREAD per cluster (k=2 and k=3)
+#    Rules out donor-driven clusters
+# ---------------------------------------------------------------
+donor_spread <- lapply(k_values, function(k) {
+  cl <- cutree(hc, k = k)
+  df_int %>%
+    mutate(cluster = cl) %>%
+    left_join(df_meta %>% dplyr::select(cell, pat), by = "cell") %>%
+    count(cluster, pat) %>%
+    group_by(cluster) %>%
+    summarise(n_donors = n_distinct(pat),
+              max_donor_share = round(max(n) / sum(n), 2)) %>%
+    mutate(k = k)
+})
+donor_spread_df <- bind_rows(donor_spread)
+cat("\n=== Donor spread per cluster ===\n")
+print(donor_spread_df)
+# Healthy: each cluster spans many donors, no single donor dominates
+# (max_donor_share > 0.5 would be a red flag)
+
+# ---------------------------------------------------------------
+# 6. RE-TEST DCF/WFA ASSOCIATION UNDER k=2
+#    Does the main conclusion survive the coarser solution?
+# ---------------------------------------------------------------
+cl_k2 <- cutree(hc, k = 2)
+
+df_k2 <- df_int %>%
+  mutate(cluster2 = cl_k2) %>%
+  left_join(df_meta %>% dplyr::select(cell, pat), by = "cell")
+
+cat("\n=== DCF/WFA distribution across k=2 clusters ===\n")
+print(table(df_k2$ident, df_k2$cluster2))
+
+chi_k2 <- chisq.test(table(df_k2$ident, df_k2$cluster2))
+cat("\nChi-square (ident vs k=2 cluster): X2 =",
+    round(unname(chi_k2$statistic), 2),
+    ", p =", signif(chi_k2$p.value, 3), "\n")
+
+fisher_k2 <- fisher.test(table(df_k2$ident, df_k2$cluster2))
+cat("\nFisher's exact (ident vs k=2 cluster): p =", signif(fisher_k2$p.value, 3), "\n")
+
+# Percentage of WFA+ vs DCF+ per k=2 cluster (direction of enrichment)
+pct_k2 <- df_k2 %>%
+  count(ident, cluster2) %>%
+  group_by(ident) %>%
+  mutate(pct = round(100 * n / sum(n), 1))
+print(pct_k2)
+
+# ---------------------------------------------------------------
+# EXPORT summary table
+# ---------------------------------------------------------------
+validation_summary <- data.frame(
+  k = k_values,
+  mean_silhouette = round(as.numeric(sil_compare), 3),
+  LOOCV_agreement = round(as.numeric(loocv_compare), 3),
+  mean_bootstrap_Jaccard = round(sapply(jaccard_list, mean), 3)
+)
+print(validation_summary)
+write_csv(validation_summary,
+          file.path(out_dir, "cluster_validation_k2_vs_k3.csv"))
+write_csv(df_cell_stab,
+          file.path(out_dir, "cell_stability_k3.csv"))
+
+# ------------------------------
+# Figure S3: stability metrics, k=2 vs k=3 (grouped bars)
+# ------------------------------
+
+df_fig_s3_metrics <- validation_summary %>%
+  pivot_longer(cols = mean_silhouette:mean_bootstrap_Jaccard,
+               names_to = "Metric", values_to = "Value") %>%
+  mutate(
+    k = paste0("k = ", k),
+    Metric = recode(Metric,
+                    mean_silhouette = "Mean silhouette",
+                    LOOCV_agreement = "LOOCV agreement",
+                    mean_bootstrap_Jaccard = "Bootstrap Jaccard"),
+    Metric = factor(Metric, levels = c("Mean silhouette",
+                                       "LOOCV agreement",
+                                       "Bootstrap Jaccard"))
+  )
+
+p_fig_s3_metrics <- ggplot(df_fig_s3_metrics, aes(x = Metric, y = Value, fill = k)) +
+  geom_col(position = position_dodge(width = 0.7), width = 0.65) +
+  scale_y_continuous(limits = c(0, 1),
+                     breaks = seq(0, 1, 0.2)) +
+  scale_fill_manual(values = c("k = 2" = "grey70", "k = 3" = "grey30")) +
+  labs(x = NULL, y = "Stability / agreement", fill = NULL) +
+  theme_classic(base_size = 12) +
+  theme(
+    axis.text.x = element_text(size = 6, color = "black",
+                               angle = 45, vjust = 1, hjust = 1),
+    axis.text.y = element_text(size = 6, color = "black"),
+    axis.title.y = element_text(size = 6),
+    legend.text = element_text(size = 6),
+    legend.position = c(0.85, 0.9),
+    legend.key.size = unit(0.3, "cm")
+  )
+
+print(p_fig_s3_metrics)
+save_fig(p_fig_s3_metrics, "Fig_S3_stability_metrics_k2_k3", w = 180/96, h = 180/96)
+
+# ------------------------------
+# Panel F: donor composition per cluster (proportional), k = 2 and k = 3
+# ------------------------------
+# Proportional stacked bars: each segment = share of a cluster's cells
+# contributed by one patient (cf. max_donor_share in the summary output).
+
+df_pat_per_cluster <- df_int %>%
+  mutate(cluster_k2 = cutree(hc, k = 2),
+         cluster_k3 = cutree(hc, k = 3)) %>%
+  left_join(df_meta %>% dplyr::select(cell, pat), by = "cell")
+
+df_spread_long <- bind_rows(
+  df_pat_per_cluster %>% count(cluster_k2, pat, name = "n") %>%
+    rename(cluster = cluster_k2) %>% mutate(k = "k = 2"),
+  df_pat_per_cluster %>% count(cluster_k3, pat, name = "n") %>%
+    rename(cluster = cluster_k3) %>% mutate(k = "k = 3")
+) %>%
+  mutate(
+    cluster = as.character(cluster),          # "1", "2", "3" (plain digits)
+    k = factor(k, levels = c("k = 2", "k = 3"))
+  )
+df_spread_long <- df_spread_long %>%
+  group_by(k, cluster) %>%
+  mutate(share = n / sum(n)) %>%
+  ungroup()
+
+p_spread_k2 <- ggplot(df_spread_long %>% filter(k == "k = 2"),
+                      aes(x = cluster, y = n, fill = pat)) +
+  geom_col(width = 0.7, position = "fill") +
+  scale_x_discrete(drop = TRUE) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+  scale_fill_viridis_d(option = "viridis") +
+  labs(x = "Cluster ID", y = "Proportion of cells per cluster",
+       title = "k = 2") +
+  theme_classic(base_size = 12) +
+  theme(
+    plot.title = element_text(size = 6, face = "plain"),
+    axis.text = element_text(size = 6, color = "black"),
+    axis.title.x = element_text(size = 6),
+    axis.title.y = element_text(size = 6),
+    legend.position = "none"
+  )
+
+p_spread_k3 <- p_spread_k2 %+% filter(df_spread_long, k == "k = 3") +
+  # same look, second facet
+  ggtitle("k = 3")
+
+library(patchwork)
+p_donor_spread <- p_spread_k2 | p_spread_k3
+
+print(p_donor_spread)
+save_fig(p_donor_spread, "Fig_S3G_donor_spread_k2_k3", w = 200/96, h = 200/96)
+```
+
+## 3.3: Cluster quality check
+
+1.  Compare series resistance (VC_Rs) and RMP between clusters
+2.  output "cluster_comparison_table.csv"
+
+```{r}
+# =========================
+# Cluster quality check
+# VC_Rs and RMP between clusters "FSI" and "non-FSI"
+# =========================
+
+# Cluster assignment
+df_int$hclust <- factor(cutree(hc, k = k_main))
+
+df_int <- df_int %>%
+  mutate(
+    cluster_label = recode(
+      as.character(hclust),
+      "1" = "FSI",
+      "2" = "non-FSI"
+    ),
+    cluster_label = factor(
+      cluster_label,
+      levels = c("FSI",  "non-FSI")
+    )
+  )
+
+# Subset the data for the two groups (Clusters)
+df_subset_clusters <- df_int %>%
+  filter(cluster_label %in% c("FSI", "non-FSI")) %>%
+  left_join(
+    df %>% dplyr::select(cell, VC_Rs),
+    by = "cell"
+  )
+
+# VC_Rs comparison
+fig_Rs_clusters <- ggplot(df_subset_clusters, aes(cluster_label, VC_Rs, fill = cluster_label)) +
+  geom_boxplot() +
+  geom_point(position = position_jitter(width = 0.1), size = 1) +
+  scale_fill_manual(values = my_colors) +
+  theme_minimal() +
+  labs(x = "Group", y = "VC_Rs")
+print(fig_Rs_clusters)
+
+# Same for RMP
+fig_RMP_clusters <- ggplot(df_subset_clusters, aes(cluster_label, RMP, fill = cluster_label)) +
+  geom_boxplot() +
+  geom_point(position = position_jitter(width = 0.1), size = 1) +
+  scale_fill_manual(values = my_colors) +
+  theme_minimal()
+print(fig_RMP_clusters)
+
+# ==========================
+# Summary table
+# ==========================
+
+# Function to calculate mean ± SEM
+mean_sem <- function(x) {
+  sprintf("%.2f ± %.2f",
+          mean(x, na.rm = TRUE),
+          sd(x, na.rm = TRUE) / sqrt(sum(!is.na(x))))
+}
+
+# VC_Rs statistics
+VC_stats <- df_subset_clusters %>%
+  group_by(cluster_label) %>%
+  summarise(value = mean_sem(VC_Rs), .groups = "drop")
+
+# Normality tests
+shapiro_FSI_Rs <- shapiro.test(df_subset_clusters$VC_Rs[df_subset_clusters$cluster_label == "FSI"])
+shapiro_nonFSI_Rs <- shapiro.test(df_subset_clusters$VC_Rs[df_subset_clusters$cluster_label == "non-FSI"])
+
+all_normal <- all(c(
+  shapiro_FSI_Rs$p.value,
+  shapiro_nonFSI_Rs$p.value
+) > 0.05)
+
+if (all_normal) {
+
+  # PARAMETRIC: one-way ANOVA
+  vc_model <- aov(VC_Rs ~ cluster_label, data = df_subset_clusters)
+  VC_p <- summary(vc_model)[[1]][["Pr(>F)"]][1]
+  test_used <- "ANOVA"
+
+} else {
+
+  # NON-PARAMETRIC: Kruskal-Wallis
+  kw <- kruskal.test(VC_Rs ~ cluster_label, data = df_subset_clusters)
+  VC_p <- kw$p.value
+  test_used <- "Kruskal-Wallis"
+  print(kw)
+  H <- as.numeric(kw$statistic)
+  k <- length(unique(df_subset_clusters$cluster_label))
+  n <- sum(!is.na(df_subset_clusters$VC_Rs))
+  
+  epsilon_sq <- (H / ((n^2 - 1) / (n + 1)))
+  epsilon_sq
+}
+print(test_used)
+print(VC_p)
+
+# RMP statistics
+RMP_stats <- df_subset_clusters %>%
+  group_by(cluster_label) %>%
+  summarise(value = mean_sem(RMP), .groups = "drop")
+
+# Shapiro normality test for each group
+shapiro_FSI_RMP <- shapiro.test(df_subset_clusters$RMP[df_subset_clusters$cluster_label == "FSI"])
+shapiro_nonFSI_RMP <- shapiro.test(df_subset_clusters$RMP[df_subset_clusters$cluster_label == "non-FSI"])
+
+all_normal <- all(c(
+  shapiro_FSI_RMP$p.value,
+  shapiro_nonFSI_RMP$p.value
+) > 0.05)
+
+if (all_normal) {
+
+  # PARAMETRIC: one-way ANOVA
+  rmp_model <- aov(RMP ~ cluster_label, data = df_subset_clusters)
+  RMP_p <- summary(rmp_model)[[1]][["Pr(>F)"]][1]
+
+  print("ANOVA result for RMP:")
+  print(summary(rmp_model))
+
+  test_used_rmp <- "ANOVA"
+  
+  # Post hoc (Tukey HSD)
+  rmp_posthoc <- TukeyHSD(rmp_model)
+  
+  print("Post hoc Tukey HSD:")
+  print(rmp_posthoc)
+
+} else {
+
+  # NON-PARAMETRIC: Kruskal-Wallis
+  rmp_kw <- kruskal.test(RMP ~ cluster_label, data = df_subset_clusters)
+  RMP_p <- rmp_kw$p.value
+
+  print("Kruskal-Wallis result for RMP:")
+  print(rmp_kw)
+
+  test_used_rmp <- "Kruskal-Wallis"
+}
+
+print(test_used_rmp)
+print(RMP_p)
+
+# Create summary table
+summary_table <- data.frame(
+  Variable = c("VC_Rs", "RMP"),
+  `FSI` = c(
+    VC_stats$value[VC_stats$cluster_label == "FSI"],
+    RMP_stats$value[RMP_stats$cluster_label == "FSI"]
+  ),
+  `non-FSI` = c(
+    VC_stats$value[VC_stats$cluster_label == "non-FSI"],
+    RMP_stats$value[RMP_stats$cluster_label == "non-FSI"]
+  ),
+  `p-value` = c(
+    signif(VC_p, 3),
+    signif(RMP_p, 3)
+  ),
+  check.names = FALSE
+)
+
+print(summary_table)
+write_csv(
+  summary_table,
+  file.path(out_dir, "cluster_comparison_table.csv")
+)
+```
+
+## 3.4: Composition of hierarchical clusters across identification groups (DCF+ vs WFA+)
+
+- Visualization of cluster distribution across in situ identification
+  groups
+
+1.  Compute proportional distribution of hierarchical clusters within
+    each identification group.
+2.  Generate stacked bar plot showing relative cluster composition for
+    DCF+ vs WFA+.
+3.  Visualize cluster proportions using normalized counts (position =
+    "fill").
+4.  Export figure (**Fig. 2B**) for publication.
+
+```{r}
+# =========================
+# Ensure factor structure
+# =========================
+
+df_int$ident <- as.factor(df_int$ident)
+df_int$hclust <- as.factor(df_int$hclust)
+df_int$cluster_label <- as.factor(df_int$cluster_label)
+
+# =========================
+# Percentage of clusters per ident
+# =========================
+
+print(df_int %>%
+  count(ident, cluster_label) %>%
+  group_by(ident) %>%
+  mutate(percent = round(100 * n / sum(n), 2)))
+
+# =========================
+# Stacked bar plot
+# =========================
+
+fig_2bar <- ggplot(df_int, aes(x = ident, fill = cluster_label)) +
+  geom_bar(position = "fill", width = 0.8) +  # relative proportions
+
+  scale_fill_manual(
+    values = my_colors,
+    guide = guide_legend(
+      override.aes = list(size = 1)  # smaller legend symbols
+    )
+  ) +
+
+  labs(
+    x = "In situ identification",
+    y = "Relative count",
+    fill = "Cluster"
+  ) +
+
+  theme_classic() +
+  theme(
+    axis.text.x  = element_text(size = 6),
+    axis.text.y  = element_text(size = 6),
+    axis.title.x = element_text(size = 8),
+    axis.title.y = element_text(size = 8),
+    legend.title = element_text(size = 8),
+    legend.text  = element_text(size = 6)
+  )
+
+print(fig_2bar)
+
+save_fig(
+  fig_2bar,
+  "Fig_2B_Stacked_Bar",
+  w = 210 / 96,
+  h = 220 / 96,
+  device = "eps"
+)
+```
+
+\small
+
+## 3.5: Cluster–Group Association (Chi-square / Fisher’s Exact Test)
+
+- Statistical test of association between identification group and
+  cluster assignment (reported in Results; no figure).
+
+```{r}
+# =========================
+# Cluster–Identification Association
+# Chi-square + Fisher’s Exact Test
+# =========================
+
+library(dplyr)
+library(tidyr)
+
+# -------------------------
+# 1. Count observations
+# -------------------------
+
+counts <- df_int %>%
+  group_by(ident, cluster_label) %>%
+  summarise(n = n(), .groups = "drop")
+
+# -------------------------
+# 2. Build contingency table
+# -------------------------
+
+contingency_tbl <- counts %>%
+  pivot_wider(
+    names_from = cluster_label,
+    values_from = n,
+    values_fill = 0
+  )
+
+print("Contingency table")
+print(contingency_tbl)
+
+# Convert to matrix format
+fisher_matrix <- as.matrix(contingency_tbl[, -1])
+rownames(fisher_matrix) <- contingency_tbl$ident
+
+# -------------------------
+# 3. Fisher's Exact Test
+# -------------------------
+fisher_res <- fisher.test(fisher_matrix)
+print(fisher_res)
+
+# -------------------------
+# 4. Chi-square test (for comparison only)
+# -------------------------
+
+chi_matrix <- fisher_matrix
+
+chi_result <- chisq.test(chi_matrix)
+
+print("Chi-square test (note: assumptions may be violated for small counts)")
+print(chi_result)
+
+# Expected counts (optional inspection)
+# chi_result$expected
+```
+
+## 3.6: DCF+ vs WFA+ comparison within the FSI subpopulation (sensitivity check)
+
+1.  The primary LMM comparison (section 1.3) was repeated on the FSI
+    cluster only (hclust = 1), i.e. restricted to cells classified as
+    fast-spiking by the unsupervised clustering.
+2.  Patient-level metadata for the FSI subset were summarized as in
+    Table 1 (Suppl_patient_metadata_FSI.csv).
+3.  Per-parameter LMMs (parameter \~ identification + (1\|patient)) with
+    LRT and BH-FDR correction were computed as in the primary analysis
+    (lmm_results_fsi).
+4.  Primary (all cells) and FSI-restricted results were merged into a
+    side-by-side comparison table with significance status per parameter
+    (Suppl_comparison_primary_vs_FSI.csv).
+
+```{r}
+library(lme4)
+library(ICC)
+library(lmerTest)
+library(emmeans)
+# ============================================================
+# FSI SUBPOPULATION ANALYSIS (hclust == 1)
+# Same pipeline as the all-cells analysis, on FSI cluster only.
+# All outputs carry the _fsi suffix so nothing is overwritten.
+# ============================================================
+
+# Create appropriate data frame for following analyses
+# FSI-only subpopulation (hclust == 1)
+df_mixed_model_fsi <- left_join(
+  df_int,
+  df_meta %>% dplyr::select(cell, pat, age, sex, patho, area, clinic),
+  by = "cell"
+) %>%
+  filter(hclust == 1)
+
+# --- sanity check: cells & patients per group after filtering ---
+df_mixed_model_fsi %>%
+  count(pat, ident) %>%
+  tidyr::pivot_wider(names_from = ident, values_from = n, values_fill = 0)
+
+# m_fsi := Average number of cells per patient (FSI subset)
+m_fsi <- mean(table(df_mixed_model_fsi$pat))
+
+# --- ICC and design effect (FSI subset) ---
+icc_results_fsi <- data.frame(Parameter = param_names, ICC = numeric(length(param_names)))
+
+for (i in 1:length(param_names)) {
+  param <- param_names[i]
+  model <- lmer(as.formula(paste(param, "~ 1 + (1 | pat)")), data = df_mixed_model_fsi)
+  icc_df <- as.data.frame(VarCorr(model))
+  icc_value <- icc_df$vcov[1] / (icc_df$vcov[1] + icc_df$vcov[2])
+  icc_results_fsi$ICC[i] <- icc_value
+}
+icc_results_fsi$DEFF <- 1 + (m_fsi - 1) * icc_results_fsi$ICC
+
+print(icc_results_fsi)
+
+# ============================================================
+# Patient-level metadata (FSI subset)
+# ============================================================
+
+# --- A2 first: patient-level summary (needed by Table 1) ---
+pat_level_fsi <- df_mixed_model_fsi %>%
+  group_by(pat) %>%
+  summarise(
+    ident = first(ident),
+    n_cells = n(),
+    age = first(age),
+    sex = first(sex),
+    patho = first(patho),
+    area = first(area),
+    clinic = first(clinic),
+    .groups = "drop"
+  )
+print(pat_level_fsi)
+
+# Helper: format continuous variable as median [min–max]
+fmt_median <- function(x) {
+  x <- x[!is.na(x)]
+  sprintf("%.1f [%.1f-%.1f]", median(x), min(x), max(x))
+}
+
+# Cells: mean [min-max]
+fmt_mean <- function(x) {
+  x <- x[!is.na(x)]
+  sprintf("%.1f [%.0f-%.0f]", mean(x), min(x), max(x))
+}
+
+df_dcf_fsi <- pat_level_fsi %>% filter(ident == "DCF+")
+df_wfa_fsi <- pat_level_fsi %>% filter(ident == "WFA+")
+
+rows_fsi <- list()
+
+# --- Age (continuous, single row with test) ---
+age_d_fsi <- pat_level_fsi$age[pat_level_fsi$ident == "DCF+"]
+age_w_fsi <- pat_level_fsi$age[pat_level_fsi$ident == "WFA+"]
+age_test_fsi <- wilcox.test(age_d_fsi, age_w_fsi, exact = FALSE)
+
+rows_fsi[[1]] <- data.frame(
+  Covariate = "Patients, n",
+  DCF = as.character(nrow(df_dcf_fsi)),
+  WFA = as.character(nrow(df_wfa_fsi)),
+  p = ""
+)
+
+rows_fsi[[2]] <- data.frame(
+  Covariate = "Cells per patient (mean [min-max])",
+  DCF = fmt_mean(df_dcf_fsi$n_cells),
+  WFA = fmt_mean(df_wfa_fsi$n_cells),
+  p = ""
+)
+
+rows_fsi[[3]] <- data.frame(
+  Covariate = "Age, years (median [min-max])",
+  DCF = fmt_median(age_d_fsi),
+  WFA = fmt_median(age_w_fsi),
+  p = sprintf("%.3f (Wilcoxon rank-sum)", age_test_fsi$p.value)
+)
+
+# --- Categorical: header row (p + test), then one row per level ---
+add_cat_fsi <- function(var, label) {
+  tab <- table(pat_level_fsi[[var]], pat_level_fsi$ident, useNA = "no")
+  ft  <- fisher.test(tab)
+
+  rows_fsi[[length(rows_fsi) + 1]] <<- data.frame(
+    Covariate = label,
+    DCF = "",
+    WFA = "",
+    p = sprintf("%.3f (Fisher's exact)", ft$p.value)
+  )
+
+  for (i in seq_len(nrow(tab))) {
+    level <- rownames(tab)[i]
+    n_d <- tab[i, "DCF+"]
+    n_w <- tab[i, "WFA+"]
+    rows_fsi[[length(rows_fsi) + 1]] <<- data.frame(
+      Covariate = paste0("  ", level),
+      DCF = sprintf("%d (%.0f%%)", n_d, 100 * n_d / nrow(df_dcf_fsi)),
+      WFA = sprintf("%d (%.0f%%)", n_w, 100 * n_w / nrow(df_wfa_fsi)),
+      p = NA_character_
+    )
+  }
+}
+
+add_cat_fsi("sex",    "Sex")
+add_cat_fsi("patho",  "Pathology")
+add_cat_fsi("area",   "Area")
+add_cat_fsi("clinic", "Recruiting site")
+
+table1_fsi <- bind_rows(rows_fsi)
+
+print(table1_fsi)
+write_csv(table1_fsi, file.path(out_dir, "Suppl_patient_metadata_FSI.csv"))
+
+# ============================================================
+# B. PER-PARAMETER LINEAR MIXED MODELS (FSI subset)
+# Value ~ ident + (1 | pat), LRT vs null, BH-FDR
+# Same procedure as the primary all-cells analysis
+# ============================================================
+
+lmm_results_fsi <- lapply(param_names, function(param) {
+  df_p <- df_mixed_model_fsi %>%
+    dplyr::select(all_of(c(param, "ident", "pat"))) %>%
+    drop_na()
+  colnames(df_p)[1] <- "Value"
+  df_p$pat <- factor(df_p$pat)
+
+  # sample sizes per method (cells and patients)
+  n_cells_DCF <- sum(df_p$ident == "DCF+")
+  n_cells_WFA <- sum(df_p$ident == "WFA+")
+  n_pat_DCF   <- n_distinct(df_p$pat[df_p$ident == "DCF+"])
+  n_pat_WFA   <- n_distinct(df_p$pat[df_p$ident == "WFA+"])
+
+  # LMM with LRT
+  m_full <- lmer(Value ~ ident + (1 | pat), data = df_p, REML = FALSE)
+  m_null <- lmer(Value ~ 1 + (1 | pat),     data = df_p, REML = FALSE)
+  lrt <- anova(m_full, m_null)
+
+  # ICC from REML null model (same subset as the LMM)
+  m_null_reml <- lmer(Value ~ 1 + (1 | pat), data = df_p, REML = TRUE)
+  vc <- as.data.frame(VarCorr(m_null_reml))
+  var_pat   <- vc$vcov[vc$grp == "pat"]
+  var_resid <- vc$vcov[vc$grp == "Residual"]
+  ICC <- var_pat / (var_pat + var_resid)
+
+  # emmeans for effect direction
+  emm   <- as.data.frame(emmeans(m_full, ~ ident))
+  contr <- as.data.frame(pairs(emmeans(m_full, ~ ident), infer = TRUE))
+
+  data.frame(
+    Parameter = param,
+    ICC = ICC,
+    singular = isSingular(m_full),
+    emmean_DCF = emm$emmean[emm$ident == "DCF+"],
+    emmean_WFA = emm$emmean[emm$ident == "WFA+"],
+    est_dcf_minus_wfa = contr$estimate,
+    CI95_lower = contr$lower,
+    CI95_upper = contr$upper,
+    SE = coef(summary(m_full))["identWFA+", "Std. Error"],
+    LRT_chisq = lrt$Chisq[2],
+    p_lrt = lrt$`Pr(>Chisq)`[2]
+  )
+}) %>% bind_rows() %>%
+  mutate(
+    p.adj.fdr = p.adjust(p_lrt, method = "BH"),
+    p.adj.signif = case_when(
+      p.adj.fdr <= 0.001 ~ "***",
+      p.adj.fdr <= 0.01  ~ "**",
+      p.adj.fdr <= 0.05  ~ "*",
+      TRUE ~ "ns"
+    )
+  ) %>%
+  arrange(p.adj.fdr)
+
+# ============================================================
+# Primary LMM analysis vs. FSI-restricted analysis
+# — comparison table
+# ============================================================
+library(dplyr)
+library(tidyr)
+
+cmp <- lmm_results %>%
+  # keep the columns of the primary analysis needed for comparison
+  dplyr::select(
+    Parameter,
+    orig_est   = est_dcf_minus_wfa,
+    orig_lo    = CI95_lower,
+    orig_hi    = CI95_upper,
+    orig_p     = p_lrt,
+    orig_q     = p.adj.fdr
+  ) %>%
+  left_join(
+    lmm_results_fsi %>%
+      dplyr::select(
+        Parameter,
+        fsi_est = est_dcf_minus_wfa,
+        fsi_lo  = CI95_lower,
+        fsi_hi  = CI95_upper,
+        fsi_p   = p_lrt,
+        fsi_q   = p.adj.fdr
+      ),
+    by = "Parameter"
+  ) %>%
+  mutate(
+    sig_orig = orig_q <= 0.05,
+    sig_fsi  = !is.na(fsi_q) & fsi_q <= 0.05,
+    # classification of the comparison outcome
+    status = case_when(
+      sig_orig & sig_fsi  ~ "significant in both",
+      sig_orig & !sig_fsi ~ "not significant in FSI subset",
+      !sig_orig & sig_fsi ~ "significant only in FSI subset",
+      TRUE                ~ "not significant in both"
+    )
+  ) %>%
+  arrange(desc(sig_fsi), fsi_q, orig_q)
+
+# formatted estimate [CI] columns for reporting
+cmp_fmt <- cmp %>%
+  mutate(
+    Parameter_display = param_dict_safe[Parameter],
+    orig_est_ci = sprintf("%.2f [%.2f; %.2f]", orig_est, orig_lo, orig_hi),
+    fsi_est_ci  = ifelse(is.na(fsi_est), "—",
+                    sprintf("%.2f [%.2f; %.2f]", fsi_est, fsi_lo, fsi_hi)),
+    orig_p_fmt = signif(orig_p, 2),
+    orig_q_fmt = signif(orig_q, 2),
+    fsi_p_fmt  = ifelse(is.na(fsi_p), "—", signif(fsi_p, 2)),
+    fsi_q_fmt   = ifelse(is.na(fsi_q), "—", signif(fsi_q, 2))
+  ) %>%
+  dplyr::select(
+    Parameter_display,
+    `Original (all cells): estimate [95% CI]` = orig_est_ci,
+    `Original p`  = orig_p_fmt,
+    `Original q`  = orig_q_fmt,
+    `FSI subset: estimate [95% CI]` = fsi_est_ci,
+    `FSI p` = fsi_p_fmt,
+    `FSI q` = fsi_q_fmt,
+    status
+  )
+
+print(as_tibble(cmp_fmt), n = Inf)
+write_csv(cmp,     file.path(out_dir, "Suppl_comparison_primary_vs_FSI_raw.csv"))
+write_csv(cmp_fmt, file.path(out_dir, "Suppl_comparison_primary_vs_FSI.csv"))
+```
+
+# 4. Uniform Manifold Approximation and Projection (UMAP) of electrophysiological data
+
+1.  Compute UMAP embedding from standardized electrophysiological
+    parameter space
+2.  Add UMAP coordinates to dataframe
+3.  Merge cluster assignments (hierarchical clustering) and
+    identification labels (DCF+/WFA+)
+4.  Visualize UMAP embedding using cluster identity as color and
+    experimental identification as shape
+5.  (Optional) alternative UMAP visualizations are commented out for
+    exploratory analysis
+
+## 4.1 UMAP with clusters as color code and identification method as shape
+
+- **Fig. 2C**
+
+```{r}
+# =========================
+# UMAP: parameter space embedding
+# =========================
+
+set.seed(261114)
+
+# Scale parameter matrix
+df_scale <- scale(df_dbl)
+
+# Compute UMAP embedding
+umap_fit <- umap(
+  df_scale,
+  n_neighbors = 40,
+  spread = 0.1,
+  min_dist = 0.05
+)
+
+# =========================
+# Build UMAP dataframe
+# =========================
+
+umap_df <- umap_fit$layout %>%
+  as.data.frame() %>%
+  rename(
+    UMAP1 = V1,
+    UMAP2 = V2
+  ) %>%
+  mutate(cell = pull(cells, cell)) %>%
+  inner_join(df_meta, by = "cell")
+
+# Add clustering information
+umap_df <- umap_df %>%
+  left_join(
+    df_int %>% dplyr::select(cell, hclust, cluster_label),
+    by = "cell"
+  )
+
+# =========================
+# Main UMAP plot (Fig. 2C)
+# =========================
+
+fig_2UMAP <- ggplot(umap_df, aes(x = UMAP1, y = UMAP2, color = cluster_label, shape = ident)) +
+  geom_point(size = 1.5) +
+  scale_color_manual(values = my_colors) +
+  scale_shape_manual(values = c("DCF+" = 16, "WFA+" = 1)) +
+  labs(
+    x = "UMAP1",
+    y = "UMAP2",
+    color = "Cluster",
+    shape = "Identification"
+  ) +
+  theme_classic2() +
+  theme(
+    axis.text.x = element_text(size = 6),
+    axis.text.y = element_text(size = 6),
+    axis.title.x = element_text(size = 8),
+    axis.title.y = element_text(size = 8),
+    legend.title = element_text(size = 8),
+    legend.text  = element_text(size = 6)
+  )
+
+print(fig_2UMAP)
+
+save_fig(
+  fig_2UMAP,
+  "Fig_2C_UMAP",
+  w = 390/96,
+  h = 290/96,
+  device = "eps"
+)
+
+# =========================
+# UMAP with k = 3 clustering (Figure S3, comparison only)
+# =========================
+
+# New df only: exploratory 3-cluster assignment on the existing UMAP embedding.
+# umap_df (primary 2-cluster solution) remains untouched.
+# (hclust_level_k3 was built on the same cells / same order as df_int;
+#  the match() on cell makes the alignment explicit and robust)
+umap_df_3 <- umap_df %>%
+  mutate(
+    cluster_k3 = factor(
+      hclust_level_k3[match(cell, df_int$cell)],
+      levels = 1:3,
+      labels = as.character(1:3)  
+    )
+  )
+
+fig_s3e_UMAP_k3 <- ggplot(
+    umap_df_3,
+    aes(x = UMAP1, y = UMAP2, color = cluster_k3, shape = ident)
+  ) +
+  geom_point(size = 1.5) +
+  scale_color_manual(
+    values = setNames(
+      unname(my_colors[c("1", "2", "3")]),
+      as.character(1:3) 
+    )
+  ) +
+  scale_shape_manual(values = c("DCF+" = 16, "WFA+" = 1)) +
+  labs(
+    x = "UMAP1",
+    y = "UMAP2",
+    color = "Cluster (k = 3)",
+    shape = "Identification"
+  ) +
+  theme_classic2() +
+  theme(
+    axis.text.x = element_text(size = 6),
+    axis.text.y = element_text(size = 6),
+    axis.title.x = element_text(size = 8),
+    axis.title.y = element_text(size = 8),
+    legend.title = element_text(size = 8),
+    legend.text  = element_text(size = 6)
+  )
+
+print(fig_s3e_UMAP_k3)
+
+save_fig(
+  fig_s3e_UMAP_k3,
+  "Fig_S3E_UMAP_k3",
+  w = 260/96, h = 180/96)
+
+
+# ------------------------------
+# Figure S3, Panel E: per-cell stability mapped onto UMAP (k = 3 solution)
+# ------------------------------
+# Stability is the color code; no cluster overlay needed. Cluster
+# cores appear as regions of high stability, low-stability cells
+# (< 0.75) localize between clusters as a "transition zone".
+
+df_stab_umap <- df_cell_stab %>%
+  left_join(umap_df %>% dplyr::select(cell, UMAP1, UMAP2), by = "cell")
+
+# Guard: every cell with a stability value needs UMAP coordinates
+stopifnot(!any(is.na(df_stab_umap$UMAP1)))
+
+p_stab_umap <- ggplot(df_stab_umap,
+                      aes(x = UMAP1, y = UMAP2, color = stability_k3)) +
+  geom_point(size = 0.8) +
+  scale_color_scico(palette = "lajolla", direction = -1,
+                    name = "Per-cell\nstability") +
+  labs(x = "UMAP1", y = "UMAP2") +
+  theme_classic(base_size = 12) +
+  theme(
+    axis.text = element_text(size = 6, color = "black"),
+    axis.title = element_text(size = 6),
+    legend.title = element_text(size = 6),
+    legend.text = element_text(size = 6)
+  ) +
+  guides(color = guide_colorbar(barwidth = 0.5, barheight = 4))
+
+print(p_stab_umap)
+save_fig(p_stab_umap, "Fig_S3F_cell_stability_umap", w = 220/96, h = 180/96)
+
+# =========================
+# Alternative / exploratory UMAP plots (commented out)
+# =========================
+
+# umap_df %>%
+#   ggplot(aes(x = UMAP1, y = UMAP2, color = ident, shape = put_type)) +
+#   geom_point(size = 2) +
+#   scale_color_manual(values = my_colors) +
+#   scale_fill_manual(values = my_colors) +
+#   theme_classic()
+
+# umap_df %>%
+#   ggplot(aes(x = UMAP1, y = UMAP2, color = hclust, shape = put_type)) +
+#   geom_point(size = 2) +
+#   scale_color_manual(values = my_colors) +
+#   scale_shape_manual(values = c("PC" = 17, "FSIN" = 16, "Non-FSIN" = 1)) +
+#   theme_classic2()
+
+# x_range <- range(umap_df$UMAP1)
+# y_range <- range(umap_df$UMAP2)
+
+# umap_df %>%
+#   ggplot(aes(x = UMAP1, y = UMAP2, color = hclust)) +
+#   geom_point(size = 2) +
+#   scale_color_manual(values = my_colors) +
+#   theme_classic2() +
+#   xlim(x_range) +
+#   ylim(y_range) +
+#   labs(title = "UMAP of All Groups")
+
+# umap_df_dcf <- umap_df[umap_df$ident == "DCF+", ]
+
+# umap_df_dcf %>%
+#   ggplot(aes(x = UMAP1, y = UMAP2, color = hclust)) +
+#   geom_point(size = 2) +
+#   scale_color_manual(values = my_colors) +
+#   theme_classic2() +
+#   xlim(x_range) +
+#   ylim(y_range) +
+#   labs(title = "UMAP of DCF+ Group Only")
+
+# umap_df_wfa <- umap_df[umap_df$ident == "WFA+", ]
+
+# umap_df_wfa %>%
+#   ggplot(aes(x = UMAP1, y = UMAP2, color = hclust)) +
+#   geom_point(size = 2) +
+#   scale_color_manual(values = my_colors) +
+#   theme_classic2() +
+#   xlim(x_range) +
+#   ylim(y_range) +
+#   labs(title = "UMAP of WFA+ Group Only")
+```
+
+## 4.2: UMAP exploration - Functional gradients per parameter over UMAP space
+
+- Visualization of electrophysiological parameter distributions across
+  the UMAP embedding
+- Each panel shows one parameter as a continuous gradient over UMAP
+  space
+- **Fig. 2D**
+
+```{r, fig.width = 4, fig.height = 3}
+# =========================
+# Merge UMAP with electrophysiological parameters
+# =========================
+
+umap_params <- left_join(
+  umap_df,
+  df_original %>% dplyr::select(cell, VC_Rs, burst, all_of(analysis_params)),
+  by = "cell"
+)
+
+# =========================
+# Parameter sets
+# =========================
+
+umap_custom <- c(
+      "ap_width", "ap_amp", "fAHP_amp", 
+      "ap_thresh", "freq_max", "rheobase", 
+      "f_i_slope", "isi_adapt", "sag_ratio", 
+      "CC_Rm", "CC_tau", "RMP"
+      )
+
+umap_full <- c(
+  "RMP", "CC_tau", "CC_Rm", "sag_ratio", "rheobase",
+  "freq_max", "f_i_slope", "onset_lat",
+  "isi_first", "isi_avg", "isi_cv", "isi_adapt",
+  "amp_cv", "amp_adapt",
+  "ap_amp", "ap_thresh", "ap_width", "ap_rise", "ap_decay",
+  "ap_upstroke", "ap_downstroke", "ap_UDR",
+  "fAHP_amp", "fAHP_time"
+)
+
+# =========================
+# Long-format transformation
+# =========================
+
+# Same display convention as the heatmap (Fig. 2B): flip sign for
+# negative-valued magnitude parameters so color intensity tracks magnitude.
+neg_params <- c("sag_amp", "fAHP_amp", "ap_downstroke")   # same list as Fig. 2B
+
+umap_long <- umap_params %>%
+  pivot_longer(
+    cols = umap_custom,
+    names_to = "parameter",
+    values_to = "value"
+  ) %>%
+  group_by(parameter) %>%
+  mutate(
+    display_value = ifelse(parameter %in% neg_params, -value, value),
+    scaled_value = scales::rescale(display_value)
+  ) %>%
+  ungroup() %>%
+  mutate(
+    parameter = factor(parameter, levels = umap_custom)
+  )
+
+# =========================
+# UMAP gradient plot (Fig. 2D)
+# =========================
+
+fig_2gradient <- ggplot(umap_long, aes(x = UMAP1, y = UMAP2, color = scaled_value)) +
+  geom_point(size = 0.8) +
+  scale_color_scico(palette = "vik") +  
+  facet_wrap(
+    ~parameter,
+    scales = "free",
+    ncol = 3,
+    labeller = as_labeller(param_dict)
+  ) +
+  labs(
+    title = NULL,
+    color = "Scaled Value"
+  ) +
+  theme_classic() +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 8),
+    axis.text.x = element_text(size = 6),
+    axis.text.y = element_text(size = 6),
+    axis.title.x = element_text(size = 8),
+    axis.title.y = element_text(size = 8),
+    legend.title = element_text(size = 6),
+    legend.text = element_text(size = 6)
+  ) +
+  guides(
+    color = guide_colorbar(
+      barwidth = 0.5,
+      barheight = 4
+    )
+  )
+
+print(fig_2gradient)
+
+save_fig(
+  fig_2gradient,
+  "Fig_2D_UMAP_gradients",
+  w = 410/96,
+  h = 500/96,
+  device = "eps"
+)
+```
+
+# 5 Further exploration of data of single patients
+
+- Map metadata on UMAP
+- **Figure S1B-C**
+
+```{r}
+library(patchwork)
+
+# =========================
+# Helper: common ggplot theme (kept inline for consistency)
+# =========================
+
+base_umap_theme <- theme_classic2() +
+  theme(
+    plot.title = element_text(size = 8, hjust = 0.5),
+    axis.text = element_text(size = 6),
+    axis.title = element_text(size = 6),
+    axis.line = element_line(linewidth = 0.3),
+    axis.ticks = element_line(linewidth = 0.3),
+    legend.position = "none"
+  )
+
+facet_umap_theme <- theme_classic2() +
+  theme(
+    axis.text = element_text(size = 6),
+    axis.title = element_text(size = 6),
+    axis.line = element_line(linewidth = 0.3),
+    axis.ticks = element_line(linewidth = 0.3),
+    legend.position = "none",
+    legend.text = element_text(size = 6),
+    legend.title = element_text(size = 6),
+    strip.text = element_blank(),
+    strip.background = element_blank()
+  )
+
+# =========================
+# Patient
+# =========================
+
+umap_df$pat <- as.factor(umap_df$pat)
+
+umap_pat <- ggplot(umap_df, aes(UMAP1, UMAP2, color = pat)) +
+  geom_point(size = 0.4) +
+  scale_color_viridis(discrete = TRUE, option = "D") +
+  labs(title = "UMAP colored by Patient", color = "Patient") +
+  base_umap_theme
+
+fig_umap_pat <- (umap_pat) 
+
+print(fig_umap_pat)
+save_fig(fig_umap_pat, "Suppl_Fig_1B_patient", w = 200/96, h = 200/96, device = "pdf")
+
+# =========================
+# Sex
+# =========================
+
+umap_df$sex <- as.factor(umap_df$sex)
+
+umap_sex <- ggplot(umap_df, aes(UMAP1, UMAP2, color = sex)) +
+  geom_point(size = 0.3) +
+  scale_color_viridis(discrete = TRUE, option = "D") +
+  labs(title = "UMAP colored by patient sex", color = "Sex") +
+  base_umap_theme
+
+fig_umap_sex <- (umap_sex)
+
+print(fig_umap_sex)
+save_fig(fig_umap_sex, "Suppl_Fig_1B_sex", w = 140/96, h = 140/96, device = "pdf")
+
+# =========================
+# Recruiting site
+# =========================
+
+umap_df$clinic <- as.factor(umap_df$clinic)
+
+umap_clin <- ggplot(umap_df, aes(UMAP1, UMAP2, color = clinic)) +
+  geom_point(size = 0.3) +
+  scale_color_viridis(discrete = TRUE, option = "D") +
+  labs(title = "UMAP colored by location of clinic", color = "Clinic") +
+  base_umap_theme
+
+fig_umap_clin <- (umap_clin)
+
+print(fig_umap_clin)
+save_fig(fig_umap_clin, "Suppl_Fig_1B_clin", w = 140/96, h = 140/96, device = "pdf")
+
+# =========================
+# Cortical area
+# =========================
+
+umap_df$area <- as.factor(umap_df$area)
+
+umap_area <- ggplot(umap_df, aes(UMAP1, UMAP2, color = area)) +
+  geom_point(size = 0.3) +
+  scale_color_viridis(discrete = TRUE, option = "D") +
+  labs(title = "UMAP colored by resection area", color = "Resection area") +
+  base_umap_theme
+
+fig_umap_area <- (umap_area)
+
+print(fig_umap_area)
+save_fig(fig_umap_area, "Suppl_Fig_1B_area", w = 140/96, h = 140/96, device = "pdf")
+
+# =========================
+# Pathology
+# =========================
+
+umap_df$patho <- as.factor(umap_df$patho)
+
+umap_patho <- ggplot(umap_df, aes(UMAP1, UMAP2, color = patho)) +
+  geom_point(size = 0.3) +
+  scale_color_viridis(discrete = TRUE, option = "D") +
+  labs(title = "UMAP colored by operation type ('patho')", color = "Pathology") +
+  base_umap_theme
+
+fig_umap_patho <- (umap_patho)
+
+print(fig_umap_patho)
+save_fig(fig_umap_patho, "Suppl_Fig_1B_patho", w = 140/96, h = 140/96, device = "pdf")
+
+# =========================
+# Age
+# =========================
+
+umap_age <- ggplot(umap_df, aes(UMAP1, UMAP2, color = age)) +
+  geom_point(size = 0.3) +
+  scale_color_scico(palette = "lajolla") +
+  labs(title = "UMAP colored by age", color = "Age") +
+  base_umap_theme +
+  theme(
+    legend.text = element_text(size = 6),
+    legend.title = element_text(size = 6)
+  )
+
+print(umap_age)
+save_fig(umap_age, "Suppl_Fig_1B_age", w = 140/96, h = 140/96, device = "pdf")
+
+# Age with color bar legend
+umap_age <- ggplot(umap_df, aes(UMAP1, UMAP2, color = age)) +
+  geom_point(size = 0.3) +
+  scale_color_scico(palette = "lajolla",
+                    name = "Age (years)",
+                    guide = guide_colorbar(barwidth = unit(0.6, "cm"),
+                                           barheight = unit(1.0, "cm"),
+                                           ticks.colour = "black")) +
+  labs(title = "UMAP colored by age") +
+  base_umap_theme +
+  theme(
+    legend.position  = "right",        
+    legend.title    = element_text(size = 6),
+    legend.text     = element_text(size = 6),
+    legend.margin   = margin(0, 0, 0, 0),
+    legend.spacing.x = unit(0, "cm")
+  )
+
+print(umap_age)
+save_fig(umap_age, "Suppl_Fig_1B_age_color_bar", w = 140/96, h = 140/96, device = "pdf")
+
+# =========================
+# Putative type
+# =========================
+
+umap_df$put_type <- as.factor(umap_df$put_type)
+
+ggplot(umap_df, aes(UMAP1, UMAP2, color = put_type)) +
+  geom_point(size = 2) +
+  scale_color_viridis(discrete = TRUE, option = "D") +
+  theme_classic2() +
+  labs(title = "UMAP colored by experimenter rating", color = "Putative cell type")
+
+# =========================
+# Highlight specific cells
+# =========================
+
+ggplot(umap_df, aes(UMAP1, UMAP2, color = cluster_label, shape = ident)) +
+  geom_point(size = 1.5, alpha = 0.3) +
+  geom_point(
+    data = umap_df %>% filter(cell %in% c(
+      "143", 
+      "35",  
+      "141"  
+    )),
+    aes(UMAP1, UMAP2, color = cluster_label),
+    size = 3,
+    alpha = 1
+  ) +
+  scale_color_manual(values = my_colors) +
+  scale_shape_manual(values = c("DCF+" = 16, "WFA+" = 1)) +
+  labs(x = "UMAP1", y = "UMAP2", color = "Cluster", shape = "Identification") +
+  theme_classic2() +
+  theme(
+    axis.text.x = element_text(size = 6),
+    axis.text.y = element_text(size = 6),
+    axis.title.x = element_text(size = 8),
+    axis.title.y = element_text(size = 8),
+    legend.title = element_text(size = 8),
+    legend.text = element_text(size = 6)
+  )
+```
+
+# 6 Exploration of anatomical markers (PV and SST) within electrophysiology (Figure 3)
+
+- PV/SST costaining labels assigned from immunohistochemistry, with
+  clear positives, potential positives, negatives, ambiguous, and "no
+  rec" categories, and merged with UMAP coordinates, cluster
+  assignments, identification, and ephys parameters via cell ID.
+- Costaining distributions tabulated per identification group and
+  cluster; PV positivity vs. group and cluster was tested with Fisher's
+  exact tests excluding unclear cells (printed).
+- PV+ cells highlighted on the global UMAP embedding (**Fig. 3D**;
+  `Fig_3D_UMAP_PV`); analogous SST+ and morphology-overlay UMAPs printed
+  for the report.
+- Reconstructed morphologies were highlighted on the UMAP with
+  cell-number labels for the morphology gallery (**Fig. 3C**;
+  `Fig_3C1_umap_morph_DCF`, `Fig_3C2_umap_morph_WFA`).
+- Confirmatory LMM + LRT analysis in clearly PV+ cells for the
+  parameters significant in the primary analysis (patient as random
+  intercept, FDR over the pre-specified family;
+  `Supplementary_table_S2LMM_confirmatory_5params_PV_only.csv`,
+  `residual_qq_PV_subset.pdf`).
+- Selected parameters were compared between DCF+ and WFA+ within PV+
+  cells as violin/jitter plots with median bars, annotated with the LMM
+  results (**Fig. 3E**; `Fig_3E_params_PV`).
+
+```{r}
+# ========================================================================
+# A. COSTAINING LABELS
+# Immunohistochemistry-based PV/SST categories:
+# clear positives, potential positives ("?"), negatives, and
+# "no rec" for cells without anatomical reconstruction.
+# ========================================================================
+
+df_anat <- df_anat_raw %>%
+  mutate(
+    # convert distance from µm to mm
+    anat_dist = anat_dist * 10^-3,
+
+    # combined PV/SST costaining category
+    anat_costain = case_when(
+      is.na(anat_morph) ~ "no rec",
+      anat_pv == "+" & anat_sst == "+" ~ "pv+sst+",
+      anat_pv == "+" & anat_sst == "-" ~ "pv+",
+      anat_sst == "+" & anat_pv == "-" ~ "sst+",
+      anat_pv == "?" & anat_sst == "-" ~ "potentially pv+",
+      anat_sst == "?" & anat_pv == "-" ~ "potentially sst+",
+      anat_pv == "-" & anat_sst == "-" ~ "both costains negative",
+      TRUE ~ "unclear"
+    ),
+    
+    # single-marker labels
+    anat_pv = case_when(
+      is.na(anat_morph) ~ "no rec",
+      anat_pv == "+" ~ "pv_pos",
+      anat_pv == "-" ~ "pv_neg",
+      anat_pv == "?" ~ "unclear"
+    ),
+
+    anat_sst = case_when(
+      is.na(anat_morph) ~ "no rec",
+      anat_sst == "+" ~ "sst_pos",
+      anat_sst == "-" ~ "sst_neg",
+      anat_sst == "?" ~ "unclear"
+    )
+  )
+
+# ========================================================================
+# B. MERGE ANATOMY + UMAP + CLUSTERING + ELECTROPHYSIOLOGY
+# ========================================================================
+
+df_anat <- umap_df %>%
+  left_join(
+    df_anat %>%
+      dplyr::select(cell, anat_morph, anat_costain, anat_pv, anat_sst, anat_dist),
+    by = "cell"
+  ) %>%
+  left_join(
+    df_int %>%
+      dplyr::select(-ident, -put_type, -hclust, -cluster_label),
+    by = "cell"
+  )
+
+# Convert to factors
+df_anat <- df_anat %>%
+  mutate(
+    anat_costain = factor(anat_costain),
+    anat_pv      = factor(anat_pv),
+    anat_sst     = factor(anat_sst),
+    anat_morph   = factor(anat_morph)
+  )
+
+# ========================================================================
+# C. DESCRIPTIVE STATISTICS
+# ========================================================================
+
+cat("PV costaining\n")
+table(df_anat$ident, df_anat$anat_pv)
+
+cat("\nSST costaining\n")
+table(df_anat$ident, df_anat$anat_sst)
+table(df_anat$cluster_label, df_anat$anat_sst)
+
+cat("\nMorphology\n")
+table(df_anat$ident, df_anat$anat_morph)
+
+table(df_anat$anat_morph, df_anat$anat_pv)
+table(df_anat$anat_morph, df_anat$anat_sst)
+
+# ---------------------------------------------------------------
+# Primary Fisher analysis (PV only, no "unclear" cells)
+# Association of PV+ with identification group and
+# with cluster membership
+# ---------------------------------------------------------------
+
+df_primary <- df_anat %>%
+  filter(anat_pv %in% c("pv_pos", "pv_neg")) %>%
+  droplevels()
+
+cont_table  <- table(df_primary$ident, df_primary$anat_pv)
+cont_table2 <- table(df_primary$cluster_label, df_primary$anat_pv)
+
+cont_table
+fisher.test(cont_table)
+
+cont_table2
+fisher.test(cont_table2)
+
+# ---------------------------------------------------------------
+# Summary costaining distribution
+# ---------------------------------------------------------------
+
+summary_table <- table(df_anat$anat_costain)
+summary_table
+
+# ---------------------------------------------------------------
+# Counts of PV+ cells
+# ---------------------------------------------------------------
+
+n_dcf_pv <- df_anat %>%
+  filter(ident == "DCF+", anat_costain == "pv+") %>%
+  nrow()
+
+n_wfa_pv <- df_anat %>%
+  filter(ident == "WFA+", anat_costain == "pv+") %>%
+  nrow()
+
+cat("Number of DCF+ PV+ cells:", n_dcf_pv, "\n")
+cat("Number of WFA+ PV+ cells:", n_wfa_pv, "\n")
+
+# ---------------------------------------------------------------
+# Additional contingency tables (incl. missing cells)
+# ---------------------------------------------------------------
+
+table(df_anat$ident, df_anat$anat_costain, useNA = "ifany")
+table(df_anat$anat_morph, df_anat$cluster_label, useNA = "ifany")
+table(df_anat$anat_morph, df_anat$anat_costain, useNA = "ifany")
+table(df_anat$anat_morph, df_anat$ident, useNA = "ifany")
+
+# ---------------------------------------------------------------
+# Summary statistics per costain group (selected parameters)
+# ---------------------------------------------------------------
+
+table_anat_groups <- df_anat %>%
+  group_by(anat_costain) %>%
+  summarise(
+    across(
+      all_of(c(
+        "RMP", "CC_Rm", "CC_tau", "sag_ratio", "freq_max", "f_i_slope",
+        "isi_adapt", "amp_adapt", "ap_thresh", "ap_width", "ap_rise",
+        "ap_decay", "fAHP_amp"
+      )),
+      list(
+        n    = ~sum(!is.na(.)),
+        mean = ~mean(., na.rm = TRUE),
+        sd   = ~sd(., na.rm = TRUE),
+        med  = ~median(., na.rm = TRUE),
+        min  = ~min(., na.rm = TRUE),
+        max  = ~max(., na.rm = TRUE)
+      ),
+      .names = "{.col}_{.fn}"
+    ),
+    .groups = "drop"
+  )
+
+table_anat_groups
+
+# ========================================================================
+# D. FIGURE 3D: UMAP WITH PV+ CELLS HIGHLIGHTED
+# ========================================================================
+
+df_anat_pv <- df_anat %>%
+  filter(anat_pv == "pv_pos")
+
+fig_3PV <- ggplot(df_anat, aes(x = UMAP1, y = UMAP2)) +
+  # background cells faint
+  geom_point(
+    aes(shape = ident, color = cluster_label),
+    size = 0.9,
+    alpha = 0.15
+  ) +
+  # PV+ highlighted
+  geom_point(
+    data = df_anat_pv,
+    aes(shape = ident, color = cluster_label),
+    size = 1.5,
+    alpha = 1
+  ) +
+  scale_shape_manual(values = c("DCF+" = 16, "WFA+" = 1), name = "Identification") +
+  scale_color_manual(values = my_colors, name = "Cluster") +
+  labs(x = "UMAP1", y = "UMAP2") +
+  theme_classic2() +
+  theme(
+    axis.text.x  = element_text(size = 6),
+    axis.text.y  = element_text(size = 6),
+    axis.title.x = element_text(size = 8),
+    axis.title.y = element_text(size = 8),
+    legend.title = element_text(size = 8),
+    legend.text  = element_text(size = 6),
+    axis.line    = element_line(size = 0.3),
+    axis.ticks   = element_line(size = 0.3)
+  )
+
+print(fig_3PV)
+save_fig(fig_3PV, "Fig_3D_UMAP_PV", w = 250/96, h = 150/96, device = "pdf")
+
+
+# ========================================================================
+# UMAP WITH SST+ CELLS HIGHLIGHTED (printed, not saved)
+# ========================================================================
+
+df_anat_sst <- df_anat %>%
+  filter(anat_sst == "sst_pos")
+
+fig_3sst <- ggplot(df_anat, aes(x = UMAP1, y = UMAP2)) +
+  geom_point(
+    aes(shape = ident, color = cluster_label),
+    size = 0.9,
+    alpha = 0.1
+  ) +
+  geom_point(
+    data = df_anat_sst,
+    aes(shape = ident, color = cluster_label),
+    size = 1.5,
+    alpha = 1
+  ) +
+  scale_shape_manual(values = c("DCF+" = 16, "WFA+" = 1), name = "Identification") +
+  scale_color_manual(values = my_colors, name = "Cluster") +
+  labs(x = "UMAP1", y = "UMAP2") +
+  theme_classic2() +
+  theme(
+    axis.text.x  = element_text(size = 6),
+    axis.text.y  = element_text(size = 6),
+    axis.title.x = element_text(size = 8),
+    axis.title.y = element_text(size = 8),
+    legend.title = element_text(size = 8),
+    legend.text  = element_text(size = 6),
+    axis.line    = element_line(size = 0.3),
+    axis.ticks   = element_line(size = 0.3)
+  )
+
+print(fig_3sst)
+
+# ========================================================================
+# UMAP WITH MORPHOLOGY OVERLAY (printed, not saved)
+# ========================================================================
+
+ggplot(df_anat, aes(x = UMAP1, y = UMAP2)) +
+  geom_point(
+    aes(color = anat_morph, shape = ident),
+    size = 1.2,
+    alpha = 1
+  ) +
+  scale_shape_manual(values = c("DCF+" = 16, "WFA+" = 1), name = "Identification") +
+  labs(x = "UMAP1", y = "UMAP2") +
+  theme_classic2() +
+  theme(
+    axis.text.x  = element_text(size = 6),
+    axis.text.y  = element_text(size = 6),
+    axis.title.x = element_text(size = 8),
+    axis.title.y = element_text(size = 8),
+    legend.title = element_text(size = 8),
+    legend.text  = element_text(size = 6)
+  )
+
+# ========================================================================
+# E. FIGURE 3C: UMAP WITH RECONSTRUCTED CELLS HIGHLIGHTED
+# Cell numbers cross-reference the morphology gallery
+# ========================================================================
+
+# cell IDs of reconstructed morphologies
+morph_cells_dcf <- c(157, 156, 154, 152, 158, 155, 39)
+morph_cells_wfa <- c(75, 7, 9, 6, 71, 143)
+
+# use ident -> my_colors for color scale
+ident_cols <- c("DCF+" = my_colors[["DCF+"]], "WFA+" = my_colors[["WFA+"]])
+
+umap_morph <- function(df_hl, hl_ident) {
+  ggplot(df_anat, aes(UMAP1, UMAP2)) +
+    # background: all cells, faint, method-colored — keeps panel info
+    geom_point(aes(color = ident), size = 0.2, alpha = 0.15) +
+    # highlighted reconstructed cells
+    geom_point(data = df_hl, aes(UMAP1, UMAP2),
+               color = ident_cols[[hl_ident]], size = 0.8) +
+    # cell number labels to cross-ref with the morphology gallery
+    {if (requireNamespace("ggrepel", quietly = TRUE))
+      ggrepel::geom_text_repel(
+        data = df_hl, aes(label = cell),
+        size = 1.8, segment.size = 0.2, min.segment.length = 0,
+        max.overlaps = 20, color = ident_cols[[hl_ident]])} +
+    scale_color_manual(values = ident_cols, guide = "none") +
+    labs(x = "UMAP1", y = "UMAP2") +
+    theme_classic2() +
+    theme(
+      axis.text.x  = element_text(size = 6),
+      axis.text.y  = element_text(size = 6),
+      axis.title.x = element_text(size = 6),
+      axis.title.y = element_text(size = 6),
+      legend.position = "none",
+      axis.line    = element_line(size = 0.3),
+      axis.ticks   = element_line(size = 0.3)
+    )
+}
+
+df_morph_dcf <- df_anat %>% filter(cell %in% morph_cells_dcf, ident == "DCF+")
+df_morph_wfa <- df_anat %>% filter(cell %in% morph_cells_wfa, ident == "WFA+")
+
+fig_3morph_dcf <- umap_morph(df_morph_dcf, "DCF+")
+fig_3morph_wfa <- umap_morph(df_morph_wfa, "WFA+")
+
+print(fig_3morph_dcf)
+print(fig_3morph_wfa)
+
+save_fig(fig_3morph_dcf, "Fig_3C1_umap_morph_DCF", w = 100/96, h = 100/96, device = "pdf")
+save_fig(fig_3morph_wfa, "Fig_3C2_umap_morph_WFA", w = 100/96, h = 100/96, device = "pdf")
+
+# ========================================================================
+# F. CONFIRMATORY ANALYSIS IN CLEARLY PV+ CELLS ONLY
+# Pre-specified: the 5 parameters significant in the primary
+# all-cells analysis (sig_params_mixed), tested in the PV+ subset
+# with the same LMM + LRT approach.
+# FDR family = 5 tests (pre-specified, not outcome-based selection
+# within this dataset).
+# ========================================================================
+
+# Long format of PV+ cells (all parameters; plots select their own subsets)
+df_anat_pv_long <- df_anat_pv %>%
+  pivot_longer(
+    cols = all_of(param_names),
+    names_to = "Parameter",
+    values_to = "Value"
+  ) %>%
+  filter(!is.na(Parameter))
+
+df_mixed_model_pv <- df_anat_pv
+
+# sanity check: cells & patients per group
+df_mixed_model_pv %>%
+  count(pat, ident) %>%
+  tidyr::pivot_wider(names_from = ident, values_from = n, values_fill = 0)
+
+# sig_params_mixed: only the parameters significant in the primary analysis
+lmm_results_pv <- lapply(sig_params_mixed, function(param) {   
+  df_p <- df_mixed_model_pv %>%
+    dplyr::select(all_of(param), ident, pat) %>%
+    drop_na()
+  colnames(df_p)[1] <- "Value"
+  df_p$pat <- factor(df_p$pat)
+
+  # sample sizes per method (cells and patients)
+  n_cells_DCF <- sum(df_p$ident == "DCF+")
+  n_cells_WFA  <- sum(df_p$ident == "WFA+")
+  n_pat_DCF   <- n_distinct(df_p$pat[df_p$ident == "DCF+"])
+  n_pat_WFA   <- n_distinct(df_p$pat[df_p$ident == "WFA+"])
+
+  # guard: need >= 2 patients per group, else skip
+  if (n_pat_DCF < 2 | n_pat_WFA < 2) {
+    warning(paste0(param, ": too few patients (", n_pat_DCF, " DCF / ",
+                   n_pat_WFA, " WFA) - skipped"))
+    return(NULL)
+  }
+
+  # LMM with LRT
+  m_full <- lmer(Value ~ ident + (1 | pat), data = df_p, REML = FALSE)
+  m_null <- lmer(Value ~ 1 + (1 | pat),     data = df_p, REML = FALSE)
+  lrt <- anova(m_full, m_null)
+
+  # emmeans for effect direction
+  emm   <- as.data.frame(emmeans(m_full, ~ ident))
+  contr <- as.data.frame(pairs(emmeans(m_full, ~ ident), infer = TRUE))
+
+  data.frame(
+    Parameter = param,
+    n_cells_DCF = n_cells_DCF,
+    n_cells_WFA = n_cells_WFA,
+    n_pat_DCF   = n_pat_DCF,
+    n_pat_WFA   = n_pat_WFA,
+    singular = isSingular(m_full),
+    emmean_DCF = emm$emmean[emm$ident == "DCF+"],
+    emmean_WFA = emm$emmean[emm$ident == "WFA+"],
+    est_dcf_minus_wfa = contr$estimate,
+    CI95_lower = contr$lower,
+    CI95_upper = contr$upper,
+    SE = coef(summary(m_full))["identWFA+", "Std. Error"],
+    LRT_chisq = lrt$Chisq[2],
+    p_lrt = lrt$`Pr(>Chisq)`[2]
+  )
+}) %>% compact() %>% bind_rows() %>%
+  mutate(
+    p.adj.fdr = p.adjust(p_lrt, method = "BH"),
+    p.adj.signif = case_when(
+      p.adj.fdr <= 0.001 ~ "***",
+      p.adj.fdr <= 0.01  ~ "**",
+      p.adj.fdr <= 0.05  ~ "*",
+      TRUE ~ "ns"
+    )
+  ) %>%
+  arrange(p.adj.fdr)
+
+print(lmm_results_pv)
+
+# ---------------------------------------------------------------
+# Final table (same column logic as the primary analysis)
+# ---------------------------------------------------------------
+final_table_pv <- lmm_results_pv %>%
+  dplyr::select(
+    Parameter, n_cells_DCF, n_cells_WFA, n_pat_DCF, n_pat_WFA, singular,
+    emmean_DCF, emmean_WFA,
+    est_dcf_minus_wfa, CI95_lower, CI95_upper,
+    p_lrt, p.adj.fdr
+  ) %>%
+  mutate(
+    Parameter = param_dict[Parameter],
+
+    # estimate + CI combined into a single column
+    `Estimate (DCF-WFA) [95% CI]` = sprintf(
+      "%.2f [%.2f; %.2f]",
+      est_dcf_minus_wfa, CI95_lower, CI95_upper
+    ),
+
+    # rounding: p columns to 4 decimals, means to 2
+    across(c(emmean_DCF, emmean_WFA), ~round(.x, 2)),
+    across(c(p_lrt, p.adj.fdr), ~round(.x, 4)),
+
+    # drop the raw estimate/CI columns
+    est_dcf_minus_wfa = NULL, CI95_lower = NULL, CI95_upper = NULL
+  ) %>%
+  # column order
+  relocate(`Estimate (DCF-WFA) [95% CI]`, .after = emmean_WFA)
+
+print(final_table_pv)
+
+# publication column names
+names(final_table_pv) <- c(
+  "Parameter",
+  "n cells DCF+", "n cells WFA+",
+  "n donors DCF+", "n donors WFA+",
+  "Singular fit",
+  "EM mean DCF+", "EM mean WFA+",
+  "Estimate (DCF-WFA) [95% CI]",
+  "p",
+  "p (FDR)"
+)
+
+print(final_table_pv)
+write_csv(final_table_pv, file.path(out_dir, "Supplementary_table_S2LMM_confirmatory_5params_PV_only.csv"))
+
+# ---------------------------------------------------------------
+# Residual diagnostics for the PV+ subset (same heuristic as the
+# primary analysis: skewness + Q-Q plots)
+# ---------------------------------------------------------------
+
+skew_pv <- sapply(sig_params_mixed, function(p) {
+  df_p <- df_mixed_model_pv %>% dplyr::select(all_of(p), ident, pat) %>% drop_na()
+  colnames(df_p)[1] <- "Value"; df_p$pat <- factor(df_p$pat)
+  m <- lmer(Value ~ ident + (1 | pat), data = df_p, REML = FALSE)
+  e1071::skewness(residuals(m))
+})
+print(round(skew_pv, 2))
+
+# Q-Q-Plots
+qq_pv <- lapply(sig_params_mixed, function(p) {
+  df_p <- df_mixed_model_pv %>% dplyr::select(all_of(p), ident, pat) %>% drop_na()
+  colnames(df_p)[1] <- "Value"; df_p$pat <- factor(df_p$pat)
+  m <- lmer(Value ~ ident + (1 | pat), data = df_p, REML = FALSE)
+  ggplot(data.frame(r = residuals(m)), aes(sample = r)) +
+    stat_qq(size = 0.8) + stat_qq_line(linewidth = 0.3) +
+    labs(title = paste0(p, " (PV+)"), x = "theoretical", y = "residuals") +
+    theme_classic(base_size = 9)
+})
+
+ggsave(file.path(out_dir, "residual_qq_PV_subset.pdf"),
+       marrangeGrob(grobs = qq_pv, nrow = 2, ncol = 3))
+
+# ========================================================================
+# G. FIGURE 3E: PV+ ONLY, SELECTED PARAMETERS
+# Significance labels from the confirmatory LMM above
+# ========================================================================
+
+# Annotation positions (per parameter, from the long data)
+y_positions <- df_anat_pv_long %>%
+  group_by(Parameter) %>%
+  summarise(
+    y.position = max(Value, na.rm = TRUE) +
+      0.15 * abs(max(Value, na.rm = TRUE)),
+    .groups = "drop"
+  )
+
+# Significance labels from the confirmatory LMM results
+stat_anno <- lmm_results_pv %>%
+  left_join(y_positions, by = "Parameter") %>%
+  mutate(
+    group1 = "DCF+",
+    group2 = "WFA+",
+    label = case_when(
+      p.adj.fdr < 0.05 ~ p.adj.signif,
+      p.adj.fdr < 0.1  ~ sprintf("p = %.3f", p.adj.fdr),
+      TRUE ~ "ns"
+    )
+  )
+
+# ---------------------------------------------------------------
+# Plot function: jitter + violin + median bar, LMM-based annotation
+# ---------------------------------------------------------------
+
+plot_pv_params <- function(data, anno, params, out_name, height) {
+
+  data_sel <- filter(data, Parameter %in% params)
+  anno_sel <- filter(anno, Parameter %in% params)
+
+  ggplot(data_sel, aes(x = ident, y = Value, color = ident)) +
+    coord_cartesian(clip = "off") +
+    geom_jitter(width = 0.1, size = 0.15, alpha = 0.8, na.rm = TRUE) +
+    geom_violin(width = 0.7, trim = TRUE, alpha = 0.25, linewidth = 0.3, na.rm = TRUE) +
+    stat_summary(fun = median, fun.min = median, fun.max = median,
+                 geom = "errorbar", width = 0.2,
+                 linewidth = 0.5, color = "black", na.rm = TRUE) +
+    stat_pvalue_manual(
+      anno_sel,
+      label = "label",
+      y.position = anno_sel$y.position,
+      tip.length = 0.01,
+      size = 2,
+      bracket.size = 0.3,
+      hide.ns = TRUE
+    ) +
+    scale_color_manual(values = my_colors) +
+    facet_wrap(
+      ~factor(Parameter, levels = params),
+      scales = "free_y",
+      ncol = 3,
+      labeller = as_labeller(param_dict),
+      drop = FALSE,
+      as.table = TRUE
+    ) +
+    labs(title = NULL, x = NULL, y = NULL) +
+    theme_classic(base_size = 14) +
+    theme(
+      panel.grid = element_blank(),
+      axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1, size = 6),
+      axis.text.y = element_text(size = 6, color = "black"),
+      axis.line = element_line(color = "black", linewidth = 0.3),
+      axis.ticks = element_line(linewidth = 0.3),
+      strip.background = element_blank(),
+      strip.text = element_text(size = 6, face = "plain", margin = margin(b = 10)),
+      legend.position = "none",
+      plot.margin = margin(t = 15, r = 5, b = 5, l = 5)
+    )
+}
+
+selected_params <- c("CC_tau", "f_i_slope", "freq_max")
+
+fig_params_pv_sel <- plot_pv_params(
+  df_anat_pv_long,
+  stat_anno,
+  selected_params,
+  "Fig_3E_params_PV",
+  height = 180/96
+)
+
+print(fig_params_pv_sel)
+save_fig(fig_params_pv_sel, "Fig_3E_params_PV", w = 220/96, h = 160/96, dev = "pdf") 
+```
+
+# 6.1 Analysis and plotting of depth information
+
+- IMARIS-derived depth datasets from three human samples imported,
+  standardized, and combined (`df_imaris`); the maximum observed depth
+  sets the axis limit for the depth panels.
+- Depth (distance from pia) of reconstructed cells summarized (mean ±
+  SEM, group-wise SEM table, Shapiro–Wilk normality, printed) and
+  compared between identification groups and between clusters using
+  Welch t-tests (printed).
+- Depth mapped onto the UMAP embedding as a continuous feature, with
+  reconstructed cells colored by depth and PV+ cells overlaid (**Fig.
+  3B**; `Fig_3B_umap_depth`).
+- Depth distributions plotted per identification group and cluster as
+  jitter + boxplots with the y-axis reversed (pia at top → deep layers
+  downward); anatomically verified PV+ (red) and SST+ (blue) cells are
+  highlighted over the grey base (**Fig. 3A**; `Fig_3A_cell_depth_v2`).
+
+```{r}
+library(gghalves)
+library(patchwork)
+library(janitor)
+library(rstatix)
+library(readr)
+library(dplyr)
+library(ggplot2)
+library(scico)
+
+# ========================================================================
+# A. LOAD IMARIS DEPTH DATA
+# Depth measurements (distance from pia) from three human samples.
+# Only max_depth is used below (axis limit for the depth panels);
+# the full IMARIS tables are kept for completeness/future use.
+# ========================================================================
+
+df_pat1 <- read_csv(file.path("data", "WFA_HUMAN_QUANT_IMARIS_PatA.csv")) %>%
+  mutate(pat = "Patient A")
+
+df_pat2 <- read_csv(file.path("data", "WFA_HUMAN_QUANT_IMARIS_PatB.csv")) %>%
+  mutate(pat = "Patient B")
+
+df_pat3 <- read_csv(file.path("data", "WFA_HUMAN_QUANT_IMARIS_PatC.csv")) %>%
+  mutate(pat = "Patient C")
+
+highlight_colors <- c(
+  "Patient A" = "#A6CEE3",
+  "Patient B" = "#F4A3C4",
+  "Patient C" = "#FDBF6F"
+)
+
+df_imaris <- bind_rows(df_pat1, df_pat2, df_pat3) %>%
+  rename(depth = `Distance from pia (µm)`) %>%
+  clean_names() %>%
+  rename(net_volume = net_volume_mm3) %>%
+  mutate(pat = factor(pat, levels = names(highlight_colors)))
+
+max_depth <- max(df_imaris$depth, na.rm = TRUE)
+
+# ========================================================================
+# B. DESCRIPTIVE STATISTICS OF CORTICAL DEPTH (reconstructed cells)
+# anat_dist = distance from pia, µm
+# ========================================================================
+
+shapiro.test(df_anat$anat_dist)
+
+mean_anat <- mean(df_anat$anat_dist, na.rm = TRUE)
+sem_anat  <- sd(df_anat$anat_dist, na.rm = TRUE) /
+  sqrt(sum(!is.na(df_anat$anat_dist)))
+n_total <- sum(!is.na(df_anat$anat_dist))
+
+# mean ± SEM overall, with n in the output
+sprintf("%.2f ± %.2f (n = %d)", mean_anat, sem_anat, n_total)
+
+tt <- t.test(anat_dist ~ ident, data = df_anat)
+sprintf("Depth by ident: t-test: t(%s) = %.2f, p = %.4f, n_DCF = %d, n_WFA = %d",
+        format(tt$parameter, digits = 2), 
+        tt$statistic, tt$p.value,
+        sum(!is.na(df_anat$anat_dist[df_anat$ident == "DCF+"])),
+        sum(!is.na(df_anat$anat_dist[df_anat$ident == "WFA+"])))
+
+# group-wise mean/SEM summary
+sem_table <- df_anat %>%
+  filter(ident %in% c("DCF+", "WFA+")) %>%
+  group_by(ident) %>%
+  summarise(
+    n = sum(!is.na(anat_dist)),
+    mean = mean(anat_dist, na.rm = TRUE),
+    sd = sd(anat_dist, na.rm = TRUE),
+    sem = sd / sqrt(n),
+    .groups = "drop"
+  )
+
+# Depth by cluster (Welch t-test)
+tt_depth_cluster <-  t.test(anat_dist ~ cluster_label, data = df_anat)
+sprintf("Depth by cluster: t-test: t(%s) = %.2f, p = %.4f, n_FSI = %d, n_non-FSI = %d",
+        format(tt_depth_cluster$parameter, digits = 2),   
+        tt_depth_cluster$statistic, tt_depth_cluster$p.value,
+        sum(!is.na(df_anat$anat_dist[df_anat$cluster_label == "FSI"])),
+        sum(!is.na(df_anat$anat_dist[df_anat$cluster_label == "non-FSI"])))
+
+# ========================================================================
+# C. FIGURE 3B: UMAP WITH DEPTH AS CONTINUOUS FEATURE
+# Grey background (all cells), depth-colored reconstructed cells,
+# PV+ cells on top
+# ========================================================================
+
+fig_3depth <- ggplot(df_anat, aes(UMAP1, UMAP2)) +
+  geom_point(color = "grey50", size = 0.3, alpha = 0.15) +
+  geom_point(
+    data = subset(df_anat, !is.na(anat_dist)),
+    aes(color = anat_dist),
+    size = 0.4, alpha = 0.9
+  ) +
+  geom_point(
+    data = df_anat_pv,
+    aes(color = anat_dist),
+    size = 0.4, alpha = 1
+  ) +
+  scale_color_scico(name = "distance from pia (µm)", palette = "lajolla") +
+  labs(x = "UMAP1", y = "UMAP2") +
+  theme_classic2() +
+  theme(
+    axis.text = element_text(size = 6),
+    axis.title = element_text(size = 6),
+    legend.text = element_text(size = 6),
+    legend.title = element_text(size = 6),
+    axis.line = element_line(size = 0.3),
+    axis.ticks = element_line(size = 0.3)
+  )
+
+print(fig_3depth)
+save_fig(fig_3depth, "Fig_3B_umap_depth", w = 250/96, h = 140/96, device = "pdf")
+
+# ========================================================================
+# D. FIGURE 3A: DEPTH DISTRIBUTIONS WITH ANATOMICALLY VERIFIED
+# CELLS HIGHLIGHTED
+# Base jitter stays grey; only cells with confirmed PV or SST
+# identity are overlaid in color (PV+: red, echoing the PV
+# immunostaining; SST+: Okabe-Ito blue).
+# ========================================================================
+
+df_depth <- df_anat %>%
+  filter(!is.na(anat_dist)) %>%
+  mutate(anat_hl = case_when(
+    anat_sst == "sst_pos" ~ "SST+",
+    anat_pv  == "pv_pos"  ~ "PV+",
+    TRUE                  ~ "unlabeled"
+  ))
+
+hl_cols <- c("PV+"   = "#B2182B",
+             "SST+"  = "#0072B2",
+             "unlabeled"     = "gray50")
+
+jit <- position_jitter(width = 0.15, seed = 2609)
+
+depth_theme <- theme_classic(base_size = 14) +
+  theme(
+    panel.grid      = element_blank(),
+    axis.line       = element_line(color = "black", linewidth = 0.3),
+    axis.ticks      = element_line(linewidth = 0.3),
+    axis.text.x     = element_text(angle = 45, vjust = 1, hjust = 1, size = 6),
+    axis.title      = element_text(size = 6),
+    axis.text.y     = element_text(size = 6, color = "black"),
+    plot.margin     = margin(t = 15, r = 5, b = 5, l = 5)
+  )
+
+# gray base layer + colored overlay, defined once, reused in both panels
+gray_layer  <- geom_point(data = . %>% filter(anat_hl == "unlabeled"),
+                          color = "gray50", shape = 16,
+                          size = 0.3, alpha = 0.35, position = jit)
+color_layer <- geom_point(data = . %>% filter(anat_hl != "unlabeled"),
+                          aes(color = anat_hl), shape = 16,
+                          size = 0.4, position = jit)
+
+p3_wfa_dcf <- ggplot(df_depth, aes(ident, anat_dist)) +
+  gray_layer + color_layer +
+  scale_color_manual(values = hl_cols, name = NULL, guide = "none") +
+  geom_boxplot(width = 0.1, alpha = 0.3, linewidth = 0.25,
+               outlier.shape = NA, position = position_nudge(x = -0.25)) +
+  geom_hline(yintercept = 0, linetype = "dashed", linewidth = 0.3) +
+  scale_y_reverse(limits = c(max_depth, 0)) +
+  labs(x = "in situ identification", y = "distance from pia (µm)") +
+  depth_theme + theme(legend.position = "none")
+
+p4_clusters <- ggplot(df_depth, aes(cluster_label, anat_dist)) +
+  gray_layer + color_layer +
+  scale_color_manual(values = hl_cols, name = NULL,
+                     breaks = names(hl_cols)[1:2]) +  # gray not in legend
+  geom_boxplot(width = 0.1, alpha = 0.3, linewidth = 0.25,
+               outlier.shape = NA, position = position_nudge(x = -0.25)) +
+  geom_hline(yintercept = 0, linetype = "dashed", linewidth = 0.3) +
+  scale_y_reverse(limits = c(max_depth, 0)) +
+  labs(x = "cluster", y = NULL) +
+  depth_theme + theme(legend.position = "right",
+                      legend.text  = element_text(size = 6),
+                      legend.key.size = unit(0.3, "cm"))
+
+fig3_cell_depth_v2 <- (p3_wfa_dcf | p4_clusters) +
+  plot_layout(widths = c(4, 4), axes = "collect_y")
+
+print(fig3_cell_depth_v2)
+save_fig(fig3_cell_depth_v2, "Fig_3A_cell_depth_v2",
+         w = 340/96, h = 180/96, device = "pdf")
+```
+
+# 7: Analysis of sEPSC frequency and kinetics
+
+- Spontaneous excitatory postsynaptic currents (sEPSCs, voltage clamp)
+  were analyzed per cell; event data were merged with cell metadata and
+  PV status.
+- Inclusion criteria: ≥ 3 sweeps and ≥ 30 s total recording per cell;
+  excluded cells and descriptive statistics (sweeps, duration, events,
+  frequency) are reported in the output; the relation between recording
+  duration and frequency estimate was checked with Spearman correlation.
+- Primary analysis: sEPSC frequency (pooled) compared between DCF+ and
+  WFA+ (all cells, and PV+ cells only) using LMM + LRT with patient as
+  random intercept, single pre-specified test
+  (`LMM_synaptic_events.csv`, `LMM_synaptic_events_PVpos.csv`).
+- Exploratory analyses: event amplitude, decay, and rise time with
+  BH-FDR correction across the three.
+- sEPSC frequency was additionally compared between clusters (FSI vs.
+  non-FSI) with the same LMM + LRT approach, plus a cell-level Wilcoxon
+  rank-sum robustness check (printed; does not account for nesting)
+  (`LMM_synaptic_events_cluster.csv`).
+- Visualization: violin/jitter panels with median bars and LRT-based
+  significance brackets for the three comparisons (**Supplementary Fig.
+  S2**, `Supplementary_Fig_S2_syn_events_lmm_panels`), and the sEPSC
+  frequency gradient on the UMAP embedding (`Fig_S2_syn_events_umap`).
+
+```{r}
+# ============================================================
+# SYNAPTIC EVENT ANALYSIS (sEPSCs, voltage clamp only)
+# Primary:   EventFreq_Hz_pooled (single pre-specified test,
+#            no FDR)
+# Exploratory: Amplitude_median, DecayTau_mean_ms,
+#            RiseTime_mean_ms (BH-FDR across the 3)
+# ============================================================
+
+library(tidyverse)
+library(lme4)
+library(emmeans)
+library(ggpubr)
+library(scico)
+
+# ------------------------------
+# 1) Load + merge
+# ------------------------------
+syn_events <- read_csv(file.path("data", "synaptic_events.csv"))
+syn_events$cell <- as.character(syn_events$cell) 
+
+# Merge synaptic measures with cell metadata (ident, pat, cluster, UMAP)
+# and PV status. Base = syn_events: keeps only cells that have event data.
+df_synaptic <- syn_events %>%
+  left_join(
+    umap_params %>% dplyr::select(cell, pat, age, ident, cluster_label, UMAP1, UMAP2),
+    by = "cell"
+  )%>%
+  left_join(
+    df_anat %>% dplyr::select(cell, anat_pv),
+    by = "cell"
+  ) %>%
+  filter(ident %in% c("DCF+", "WFA+"))
+
+# ------------------------------
+# 2) Sanity checks — run BEFORE any modeling
+# ------------------------------
+
+# a) Did the merge find metadata for every cell?
+df_synaptic %>% filter(is.na(ident)) %>% nrow()   # should be 0
+
+# b) Cells & patients per group (the real n for this analysis)
+df_synaptic %>%
+  count(pat, ident) %>%
+  tidyr::pivot_wider(names_from = ident, values_from = n, values_fill = 0)
+
+# c) Frequency distribution: skew / zero-event cells
+summary(df_synaptic$EventFreq_Hz_pooled)
+df_synaptic %>% filter(EventFreq_Hz_pooled == 0) %>% nrow()
+
+# ------------------------------
+# 3) Quality control + descriptive statistics
+# ------------------------------
+# Pre-specified inclusion criteria: >= 3 sweeps and >= 30 s
+# total recording.
+
+# Excluded cells (report in supplement)
+df_synaptic %>% filter(Nsweeps < 3 | TotalDuration_s < 30) %>%
+  dplyr::select(cell, ident, pat)
+
+# Apply the inclusion criteria directly
+df_synaptic <- df_synaptic %>%
+  filter(Nsweeps >= 3, TotalDuration_s >= 30)
+
+# Descriptive statistics for reporting (included cells only)
+print(df_synaptic %>%
+  summarise(
+    n_cells        = n(),
+    sweeps_med     = median(Nsweeps),
+    sweeps_min     = min(Nsweeps),
+    sweeps_max     = max(Nsweeps),
+    duration_med   = median(TotalDuration_s),
+    duration_IQR   = paste0("[", round(quantile(TotalDuration_s, .25), 1),
+                           ", ", round(quantile(TotalDuration_s, .75), 1), "]"),
+    duration_min   = min(TotalDuration_s),
+    duration_max   = max(TotalDuration_s),
+    events_med     = median(N_events_total),
+    events_min     = min(N_events_total),
+    events_max     = max(N_events_total),
+    freq_med       = median(EventFreq_Hz_pooled),
+    freq_min       = min(EventFreq_Hz_pooled),
+    freq_max       = max(EventFreq_Hz_pooled)
+  ))
+
+# Is the frequency estimate related to recording duration?
+cor_test_duration <- cor.test(~ TotalDuration_s + EventFreq_Hz_pooled,
+                              data = df_synaptic,
+                              method = "spearman")
+print(cor_test_duration) 
+
+# ------------------------------
+# 4) LMM + LRT: DCF+ vs WFA+ (all cells with event data)
+# ------------------------------
+# Primary: frequency, single pre-specified test (no FDR)
+# Exploratory: amplitude/decay/rise, BH across the 3
+
+syn_params_primary <- "EventFreq_Hz_pooled"
+syn_params_explor  <- c("Amplitude_median", "DecayTau_mean_ms", "RiseTime_mean_ms")
+
+# single primary outcome parameter used by the figure panels
+lmm_synaptic <- function(df, params, family_label) {
+  lapply(params, function(param) {
+    df_p <- df %>%
+      dplyr::select(all_of(param), ident, pat) %>%
+      drop_na()
+    colnames(df_p)[1] <- "Value"
+    df_p$pat <- factor(df_p$pat)
+
+    n_cells_DCF <- sum(df_p$ident == "DCF+")
+    n_cells_WFA  <- sum(df_p$ident == "WFA+")
+    n_pat_DCF   <- n_distinct(df_p$pat[df_p$ident == "DCF+"])
+    n_pat_WFA   <- n_distinct(df_p$pat[df_p$ident == "WFA+"])
+
+    m_full <- lmer(Value ~ ident + (1 | pat), data = df_p, REML = FALSE)
+    m_null <- lmer(Value ~ 1 + (1 | pat),     data = df_p, REML = FALSE)
+    lrt <- anova(m_full, m_null)
+
+    emm <- as.data.frame(emmeans(m_full, ~ ident))
+    contr <- as.data.frame(pairs(emmeans(m_full, ~ ident), infer = TRUE))
+
+    data.frame(
+      Parameter = param,
+      n_cells_DCF = n_cells_DCF, n_cells_WFA = n_cells_WFA,
+      n_pat_DCF = n_pat_DCF, n_pat_WFA = n_pat_WFA,
+      singular = isSingular(m_full),
+      emmean_DCF = emm$emmean[emm$ident == "DCF+"],
+      emmean_WFA = emm$emmean[emm$ident == "WFA+"],
+      est_dcf_minus_wfa = contr$estimate,
+      CI95_lower = contr$lower, CI95_upper = contr$upper,
+      LRT_chisq = lrt$Chisq[2],
+      p_lrt = lrt$`Pr(>Chisq)`[2]
+    )
+  }) %>% compact() %>% bind_rows() %>%
+    mutate(Family = family_label)
+}
+
+# Primary
+lmm_syn_freq <- lmm_synaptic(df_synaptic, syn_params_primary, "primary")
+
+# Exploratory (BH across the 3)
+lmm_syn_expl <- lmm_synaptic(df_synaptic, syn_params_explor, "exploratory") %>%
+  mutate(p.adj.fdr = p.adjust(p_lrt, method = "BH"))
+
+lmm_syn_results <- bind_rows(lmm_syn_freq)
+print(lmm_syn_results)
+write_csv(lmm_syn_results, file.path(out_dir, "LMM_synaptic_events.csv"))
+
+# ------------------------------
+# 5) LMM + LRT: PV+ cells only (anat_pv == "pv_pos")
+# ------------------------------
+
+df_synaptic_pv <- df_synaptic %>% filter(anat_pv == "pv_pos")
+
+lmm_syn_freq_pv <- lmm_synaptic(df_synaptic_pv, syn_params_primary, "primary PV+ only")
+
+lmm_syn_expl_pv <- lmm_synaptic(df_synaptic_pv, syn_params_explor, "exploratory PV+ only") %>%
+  mutate(p.adj.fdr = p.adjust(p_lrt, method = "BH"))
+
+lmm_syn_results_pv <- bind_rows(lmm_syn_freq_pv)
+print(lmm_syn_results_pv)
+write_csv(lmm_syn_results_pv,
+          file.path(out_dir, "LMM_synaptic_events_PVpos.csv"))
+
+# ------------------------------
+# 6) LMM: sEPSC frequency ~ cluster_label (FSI vs non-FSI)
+# ------------------------------
+
+df_syn_cluster <- df_synaptic %>%
+  filter(!is.na(cluster_label), !is.na(EventFreq_Hz_pooled)) %>%
+  mutate(cluster_label = factor(cluster_label))
+
+m_full_cl <- lmer(EventFreq_Hz_pooled ~ cluster_label + (1 | pat),
+                  data = df_syn_cluster, REML = FALSE)
+m_null_cl <- lmer(EventFreq_Hz_pooled ~ 1 + (1 | pat),
+                  data = df_syn_cluster, REML = FALSE)
+lrt_cl <- anova(m_full_cl, m_null_cl)
+
+emm_cl   <- as.data.frame(emmeans(m_full_cl, ~ cluster_label))
+contr_cl <- as.data.frame(pairs(emmeans(m_full_cl, ~ cluster_label), infer = TRUE))
+
+lmm_syn_cluster <- data.frame(
+  Parameter = syn_params_primary,
+  n_cells_FSI    = sum(df_syn_cluster$cluster_label == "FSI"),
+  n_cells_nonFSI = sum(df_syn_cluster$cluster_label == "non-FSI"),
+  n_pat_FSI      = n_distinct(df_syn_cluster$pat[df_syn_cluster$cluster_label == "FSI"]),
+  n_pat_nonFSI   = n_distinct(df_syn_cluster$pat[df_syn_cluster$cluster_label == "non-FSI"]),
+  singular = isSingular(m_full_cl),
+  emmean_FSI    = emm_cl$emmean[emm_cl$cluster_label == "FSI"],
+  emmean_nonFSI = emm_cl$emmean[emm_cl$cluster_label == "non-FSI"],
+  est_fsi_minus_nonfsi = contr_cl$estimate,
+  CI95_lower = contr_cl$lower,
+  CI95_upper = contr_cl$upper,
+  LRT_chisq = lrt_cl$Chisq[2],
+  p_lrt = lrt_cl$`Pr(>Chisq)`[2]
+)
+
+print(lmm_syn_cluster)
+write_csv(lmm_syn_cluster, file.path(out_dir, "LMM_synaptic_events_cluster.csv"))
+
+# ---------------------------------------------------------------
+# 6b) Robustness check: Wilcoxon rank-sum test for the cluster
+# comparison. Cell-level test; does NOT account for nesting
+# within patients — interpret with caution.
+# ---------------------------------------------------------------
+
+wilcox_cells <- wilcox.test(EventFreq_Hz_pooled ~ cluster_label,
+                            data = df_syn_cluster,
+                            exact = FALSE, conf.int = TRUE)
+cat("Cell-level Wilcoxon: p =",
+    format.pval(wilcox_cells$p.value, digits = 3), "\n")
+
+# ------------------------------
+# 7) Supplementary figure: 3 panels,
+#    p-values from the LMM tables (p_lrt, no FDR)
+#    Panel A: DCF+ vs WFA+ (all cells)      -> lmm_syn_freq$p_lrt
+#    Panel B: DCF+ vs WFA+ (PV+ only)       -> lmm_syn_freq_pv$p_lrt
+#    Panel C: non-FSI vs FSI (cluster_label) -> lmm_syn_cluster$p_lrt
+# ------------------------------
+
+# Helper: stars from raw p_lrt (no FDR)
+p_to_label <- function(p) {
+  case_when(
+    is.na(p) ~ "ns",
+    p <= 0.001 ~ "***",
+    p <= 0.01  ~ "**",
+    p <= 0.05  ~ "*",
+    TRUE ~ "ns"
+  )
+}
+
+# Shared panel function: violin/jitter + median line + LRT-based bracket
+plot_lmm_panel <- function(df, group_var, group_levels, param,
+                           p_val, title, y_lab = "sEPSC frequency (Hz)") {
+  col <- as.character(substitute(group_var))
+  df_p <- df %>%
+    dplyr::select({{ group_var }}, all_of(param)) %>%
+    drop_na() %>%
+    filter({{ group_var }} %in% group_levels) %>%
+    mutate({{ group_var }} := factor({{ group_var }}, levels = group_levels))
+
+  stat_anno <- data.frame(
+    group1 = group_levels[1],
+    group2 = group_levels[2],
+    label  = p_to_label(p_val),
+    y.position = max(df_p[[param]], na.rm = TRUE) * 1.08
+  )
+
+  ggplot(df_p, aes(x = .data[[col]], y = .data[[param]], color = .data[[col]])) +
+    coord_cartesian(clip = "off") +
+    geom_jitter(width = 0.1, size = 0.6, alpha = 1) +
+    geom_violin(width = 0.7, trim = TRUE, alpha = 0.25, linewidth = 0.3) +
+    stat_summary(fun = median, geom = "crossbar",
+                 width = 0.25, linewidth = 0.3,
+                 color = "black", na.rm = TRUE) +
+    ggpubr::stat_pvalue_manual(stat_anno, label = "label",
+                               tip.length = 0.01, size = 3, hide.ns = FALSE) +
+    scale_color_manual(values = my_colors) +
+    labs(title = title, x = NULL, y = y_lab) +
+    theme_classic(base_size = 8) +
+    theme(
+      legend.position = "none",
+      axis.text.x = element_text(size = 6, color = "black"),
+      axis.text.y = element_text(size = 6, color = "black"),
+      axis.title.y = element_text(size = 7),
+      plot.title = element_text(size = 7, face = "plain"),
+      plot.margin = margin(t = 15, r = 5, b = 5, l = 5)
+    )
+}
+
+pA <- plot_lmm_panel(df_synaptic, ident, c("DCF+", "WFA+"), syn_params_primary,
+                    lmm_syn_freq$p_lrt[1],
+                    "All cells (DCF+ vs. WFA+)")
+
+pB <- plot_lmm_panel(df_synaptic %>% filter(anat_pv == "pv_pos"),
+                     ident, c("DCF+", "WFA+"), syn_params_primary,
+                     lmm_syn_freq_pv$p_lrt[1],
+                     "Only PV+ (DCF+ vs. WFA+)")
+
+pC <- plot_lmm_panel(df_synaptic %>% filter(!is.na(cluster_label)),
+                     cluster_label, c("non-FSI", "FSI"), syn_params_primary,
+                     lmm_syn_cluster$p_lrt[1],
+                     "Cluster (non-FSI vs. FSI)")
+
+# Composite: 3 panels side by side
+library(patchwork)
+p_syn_pairwise <- (pA | pB | pC) +
+  plot_layout(nrow = 1) &
+  theme(plot.tag = element_text(size = 8))
+
+print(p_syn_pairwise)
+save_fig(p_syn_pairwise, "Supplementary_Fig_S2_syn_events_lmm_panels",
+         w = 410/96, h = 250/96, dev = "pdf")
+
+# ------------------------------
+# 8) UMAP with frequency gradient
+# ------------------------------
+
+fig_syn_umap <- ggplot(
+    df_synaptic,
+    aes(x = UMAP1, y = UMAP2, color = EventFreq_Hz_pooled)
+  ) +
+  geom_point(size = 0.8) +
+  scale_color_scico(palette = "lajolla") +
+  labs(title = NULL, color = "sEPSC\nfrequency (Hz)") +
+  theme_classic() +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    strip.background = element_blank(),
+    strip.text = element_text(size = 8),
+    axis.text.x = element_text(size = 6),
+    axis.text.y = element_text(size = 6),
+    axis.title.x = element_text(size = 8),
+    axis.title.y = element_text(size = 8),
+    legend.title = element_text(size = 6),
+    legend.text = element_text(size = 6)
+  ) +
+  guides(color = guide_colorbar(barwidth = 0.5, barheight = 4))
+
+print(fig_syn_umap)
+save_fig(fig_syn_umap, "Fig_S2_syn_events_umap", w = 200/96, h = 250/96)
+```

@@ -1,0 +1,9 @@
+data/
+output/
+2026_Human_FSI_Parameters_R.Rproj
+.Rhistory
+.RData
+.Rproj.user/
+*.html
+*.Rmd_check*
+.DS_Store
