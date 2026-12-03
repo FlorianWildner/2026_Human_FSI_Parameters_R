@@ -10,9 +10,10 @@ characterization, cortical depth, and spontaneous synaptic input.
 
 | Path | Content |
 |---|---|
-| `analysis.Rmd` | Full pipeline (this repository's main file) |
+| `FSIN_intrinsic.Rmd` | Full pipeline (this repository's main file) |
 | `data/` | Input CSVs (not included, see *Data availability*) |
 | `output/` | Generated figures and tables (created at runtime) |
+| `WFA_IMRAIS.R` | Additional analysis of imaging data |
 
 ## Pipeline overview
 
